@@ -907,6 +907,34 @@ class HermesProviderTests(VaultCase):
         self.assertIn("shutdown", log)
         self.assertIn("still running", log)
 
+    def test_start_context_refreshes_only_on_genuine_reset(self):
+        plugin = self.load_provider()
+        prov = plugin.SecondBrainProvider()
+        prov.initialize("session-A", cwd=str(self.vault))
+        calls = []
+        state = {'text': 'synthetic-amber'}
+        def build(*args, **kwargs):
+            calls.append(state['text'])
+            return state['text']
+        prov._core.build_start_context = build
+        self.assertIn('synthetic-amber', prov.system_prompt_block())
+        state['text'] = 'synthetic-violet'
+        self.assertIn('synthetic-amber', prov.system_prompt_block())
+        for kwargs in ({'reason':'resume'}, {'reason':'branch'},
+                       {'reason':'compression'}, {'rewound':True}, {}):
+            prov.on_session_switch('session-continuation', reset=False, **kwargs)
+            self.assertIn('synthetic-amber', prov.system_prompt_block())
+        self.assertEqual(calls, ['synthetic-amber'])
+        prov.on_session_switch('session-B', reset=True, parent_session_id='session-A')
+        self.assertIsNone(prov._start_ctx)
+        self.assertEqual(prov._session, 'session-B')
+        self.assertEqual(prov._parent_session, 'session-A')
+        self.assertIn('synthetic-violet', prov.system_prompt_block())
+        self.assertEqual(calls, ['synthetic-amber', 'synthetic-violet'])
+        state['text'] = 'synthetic-teal'
+        prov.on_session_switch('session-B', reset=True)
+        self.assertIn('synthetic-teal', prov.system_prompt_block())
+
     def test_global_switch_blocks_all_provider_paths_and_cached_context(self):
         from unittest.mock import patch
         plugin = self.load_provider()

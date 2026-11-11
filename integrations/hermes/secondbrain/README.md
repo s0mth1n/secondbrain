@@ -65,3 +65,12 @@ Pre-init registered names and stale offered tools cannot bypass the dispatch
 gate. Primary create/dedup behavior is unchanged. This closes a legacy gap that
 the prior automatic sync-only tests did not cover; do not claim earlier versions
 blocked all nonprimary mutations. MCP and manual CLI behavior is unchanged.
+
+### Startup context and conversation reset
+
+Startup context is cached for a conversation, not refreshed every turn. An owning
+Hermes `on_session_switch(..., reset=True)` marks a genuinely new conversation and
+clears that cache. The next startup-block request rebuilds it from current vault
+context. `reset=False` (resume, branch, compression and rewind) retains the static
+block, even if the storage session ID changes. This follows the host lifecycle;
+it is not live context refresh, and does not change per-turn recall or captures.

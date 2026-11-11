@@ -210,6 +210,10 @@ class SecondBrainProvider(MemoryProvider):
             pass
 
     def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        # The owning API marks genuinely new conversations explicitly. Resume,
+        # branch, compression and rewind keep the static conversation context.
+        if kwargs.get("reset") is True:
+            self._start_ctx = None
         self._session = new_session_id
         if "parent_session_id" in kwargs:
             self._parent_session = kwargs.get("parent_session_id") or ""
