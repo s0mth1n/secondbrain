@@ -35,6 +35,70 @@ tools it may or may not call. Hooks run whether or not the model remembers to.
 - Hook-state files are atomically replaced with mode 0600, including files made by older versions with wider permissions. State in inactive sessions is not rewritten until they are used again.
 - Hooks fail open: any error is logged to `.secondbrain/hook.log` and the harness gets an empty result.
 
+## Promotion single-use and interrupted attempts
+
+Promotion and discard serialize on `.secondbrain/capture-lifecycle.lock` on
+one machine. Two processes cannot promote the same capture to different notes.
+Discard after promotion is refused, preserving the promotion evidence. Prior
+promotions remain terminal even in legacy ledgers with a later discard row. A
+previously discarded capture can still be explicitly reviewed and promoted once.
+Raw captures remain in quarantine until ordinary explicit pruning; promotion
+does not delete them. Manual promotion is still available with hooks/capture off.
+
+Before creating a note, promotion writes a private, atomic 0600 receipt under
+`.secondbrain/capture-promotions/`. Its filename is the SHA-256 of the capture
+ID. It contains the capture ID, attempt time, type and slug, not transcript text.
+A completed receipt also contains the created note path. Receipts are deliberately
+retained, even when the capture decision append fails. Successful promotions
+also keep the existing decision ledger and `source=capture:<id>` provenance.
+
+Invalid type/slug and hard duplicate refusals leave no receipt, so a corrected
+request can retry. An unexpected error or process exit may happen after a note
+was committed. That leaves a `promoting` receipt and blocks both promotion and
+discard until local review. A `promoted` receipt means note creation returned
+success, even if the later decision-ledger append failed. Do not delete such a
+receipt to make a retry work. These are atomic local writes, not an fsync-backed
+transaction or a multi-machine guarantee.
+
+To inspect an interrupted attempt from the vault root, set the real capture ID
+and run this local command (nothing is sent anywhere):
+
+```bash
+CAPTURE_ID=the-id-from-the-error
+python3 - "$CAPTURE_ID" <<'PY'
+import hashlib, json, pathlib, sys
+cid = sys.argv[1]
+p = pathlib.Path('.secondbrain/capture-promotions') / (hashlib.sha256(cid.encode()).hexdigest() + '.json')
+print(p)
+print(json.dumps(json.loads(p.read_text()), indent=2))
+PY
+python3 execution/store.py log --limit 100
+```
+
+For recovery, first stop local promotion/writer processes. Inspect the receipt,
+canonical notes matching its type/slug and time, and the revision log for
+`source=capture:<id>`. Missing provenance alone does not prove no note was
+written: the failure may have occurred between the note write and the log.
+If a note exists, keep the receipt and use that note; do not promote again.
+A completed receipt's `path` identifies it directly. If desired, repair a missing
+ledger entry only after verifying the actual note path:
+
+```bash
+python3 - "$CAPTURE_ID" 'brain/notes/the-verified-note.md' <<'PY'
+import sys
+sys.path.insert(0, 'execution')
+import harness
+vault = harness.vault_root()
+with harness._lock(vault, 'capture-lifecycle.lock'):
+    harness._decide(vault, sys.argv[1], 'promoted', path=sys.argv[2])
+PY
+```
+
+Only when inspection establishes that **no note was created** may the reviewer
+remove that exact `promoting` receipt file printed above and retry promotion.
+Do not clear claims wholesale, remove completed receipts, or treat an empty
+revision log as permission to retry. There is no automatic recovery/erasure.
+
 ## Recall eligibility and explicit history
 
 Automatic recall injects only current/active curated notes, not notes explicitly marked superseded or deprecated. Unrecognised/custom truth states are excluded from automatic/active-only search but remain available through explicit `all`. It labels `STALE` metadata, retains complete source paths, and stays within `recall_max_chars`; this is reference evidence, not a correctness or verification guarantee. Query normalization preserves Unicode words and up to 32 distinct content terms. It is lexical, not a semantic retriever or a proven answerability classifier.

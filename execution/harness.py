@@ -556,7 +556,10 @@ def _promotions(vault):
             for line in f:
                 try:
                     r = json.loads(line)
-                    out[r["id"]] = r
+                    # Legacy versions allowed discard to overwrite promotion.
+                    # A past promotion remains terminal even in those ledgers.
+                    if out.get(r["id"], {}).get("decision") != "promoted":
+                        out[r["id"]] = r
                 except (ValueError, KeyError):
                     continue
     except OSError:
@@ -586,29 +589,84 @@ def find_capture(vault, cid):
     return None
 
 
-def promote(vault, cid, note_type, slug, body=None, title="", actor="human-reviewed"):
-    """Explicit, reviewed promotion of a raw capture into curated memory."""
-    import store
-    rec = find_capture(vault, cid)
-    if not rec:
-        raise ValueError(f"no capture with id {cid}")
+def _promotion_claim_path(vault, cid):
+    # Use an opaque filename even if an imported raw record has an unusual ID.
+    key = hashlib.sha256(cid.encode("utf-8")).hexdigest()
+    return os.path.join(state_dir(vault), "capture-promotions", key + ".json")
+
+
+def _write_promotion_claim(path, record):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".promotion-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _check_promotion_unused(vault, cid):
     if _promotions(vault).get(cid, {}).get("decision") == "promoted":
         raise ValueError(f"capture {cid} was already promoted")
-    if body is None:
-        body = ("Promoted from raw capture {} ({}, {}). Review and rewrite before relying on it.\n\n"
-                "> {}\n\n> {}").format(cid, rec.get("harness"), rec.get("ts"),
-                                       (rec.get("prompt") or "").replace("\n", "\n> "),
-                                       (rec.get("assistant") or "").replace("\n", "\n> "))
-    res = store.create_note(vault, note_type, slug, title=title, body=body,
-                            actor=actor, source=f"capture:{cid}")
-    _decide(vault, cid, "promoted", path=res["path"])
-    return res
+    if os.path.lexists(_promotion_claim_path(vault, cid)):
+        raise ValueError(f"capture {cid} has a promotion claim; review the claim and notes before retrying")
+
+
+def promote(vault, cid, note_type, slug, body=None, title="", actor="human-reviewed"):
+    """Explicit, reviewed, single-use promotion on one machine.
+
+    Lock order: capture-lifecycle -> store write -> captures append (the store
+    releases its lock before returning). No capture append path takes the
+    lifecycle lock. A private claim survives ambiguous failures, including a
+    note committed before a provenance/decision failure, so retries cannot
+    silently create a second note. This is atomic state, not crash durability.
+    """
+    import store
+    with _lock(vault, "capture-lifecycle.lock"):
+        rec = find_capture(vault, cid)
+        if not rec:
+            raise ValueError(f"no capture with id {cid}")
+        _check_promotion_unused(vault, cid)
+        # Validate the same type/slug rules before making a claim. Ordinary
+        # input errors and hard duplicate refusals must remain retryable.
+        if note_type.lower() not in store.OKF_TYPES:
+            raise ValueError(f"unknown type: {note_type}")
+        store._validate_slug(re.sub(r"^\d{4}-\d{2}-\d{2}-", "", slug or ""))
+        if body is None:
+            body = ("Promoted from raw capture {} ({}, {}). Review and rewrite before relying on it.\n\n"
+                    "> {}\n\n> {}").format(cid, rec.get("harness"), rec.get("ts"),
+                                           (rec.get("prompt") or "").replace("\n", "\n> "),
+                                           (rec.get("assistant") or "").replace("\n", "\n> "))
+        claim = _promotion_claim_path(vault, cid)
+        record = {"id": cid, "decision": "promoting",
+                  "note_type": note_type, "slug": slug,
+                  "ts": datetime.datetime.now(datetime.timezone.utc).isoformat()}
+        _write_promotion_claim(claim, record)
+        try:
+            res = store.create_note(vault, note_type, slug, title=title, body=body,
+                                    actor=actor, source=f"capture:{cid}")
+        except store.DuplicateError:
+            # create_note's duplicate refusals occur before any note write.
+            os.unlink(claim)
+            raise
+        # Keep the pending claim on every unexpected failure. A failed call
+        # does not establish that create_note left no canonical note behind.
+        _write_promotion_claim(claim, {**record, "decision": "promoted", "path": res["path"]})
+        _decide(vault, cid, "promoted", path=res["path"])
+        return res
 
 
 def discard(vault, cid):
-    if not find_capture(vault, cid):
-        raise ValueError(f"no capture with id {cid}")
-    _decide(vault, cid, "discarded")
+    with _lock(vault, "capture-lifecycle.lock"):
+        if not find_capture(vault, cid):
+            raise ValueError(f"no capture with id {cid}")
+        # Never overwrite a promoted decision (or unresolved claim): doing so
+        # would make the same capture eligible for a second promotion.
+        _check_promotion_unused(vault, cid)
+        _decide(vault, cid, "discarded")
 
 
 def prune_captures(vault, days=None, cfg=None):
