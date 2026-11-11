@@ -134,6 +134,24 @@ m.history_snapshot=paused;m.archive(sys.argv[2],sys.argv[3])
   self.assertNotEqual(p.returncode,0)
   self.assertEqual(list(self.b.iterdir()),[prior]);self.assertEqual(prior.read_bytes(),b'PRIOR')
 
+ def test_nonregular_history_fails_closed_without_opening(self):
+  side=self.v/'.secondbrain';side.mkdir();db=side/'vault.fts5.db'
+  archive=self.b/'snapshot.tar.gz';archive.write_bytes(b'PRIOR')
+  for kind in ('directory','fifo','dangling-symlink'):
+   with self.subTest(kind=kind):
+    if kind=='directory':db.mkdir()
+    elif kind=='fifo':os.mkfifo(db)
+    else:db.symlink_to(self.root/'missing')
+    try:
+     with mock.patch.object(backup.sqlite3,'connect',side_effect=AssertionError('nonregular DB must not be opened')):
+      with self.assertRaisesRegex(ValueError,'not a regular file'):
+       backup.archive(self.v,archive)
+     self.assertEqual(archive.read_bytes(),b'PRIOR')
+     self.assertEqual(list(self.b.iterdir()),[archive])
+    finally:
+     if kind=='directory':db.rmdir()
+     else:db.unlink()
+
  def test_history_database_symlink_refused(self):
   side=self.v/'.secondbrain';side.mkdir();outside=self.root/'outside.db';outside.write_bytes(b'outside')
   (side/'vault.fts5.db').symlink_to(outside)

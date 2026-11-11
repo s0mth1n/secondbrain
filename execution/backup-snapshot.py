@@ -9,6 +9,7 @@ import fcntl
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import tarfile
 import tempfile
 import time
@@ -23,10 +24,12 @@ def history_snapshot(source, destination):
     The derived index may contain raw intake; never include the full DB. Legacy
     access_log.query values, when present, are private history and retained.
     """
-    if source.is_symlink():
-        raise ValueError('refusing symlinked history database')
-    if not source.is_file():
+    try:
+        mode = source.lstat().st_mode
+    except FileNotFoundError:
         return False
+    if not stat.S_ISREG(mode):
+        raise ValueError('history database exists but is not a regular file')
     deadline = time.monotonic() + 60
     def progress(*_):
         if time.monotonic() > deadline:

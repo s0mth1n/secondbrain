@@ -43,7 +43,8 @@ Access rows reflect one coherent SQLite snapshot, not necessarily the end of
 the file scan. The Git bundle is made separately, so it is not the same instant
 as the working-tree snapshot. File deletion/rotation, storage failure and
 hardware power-loss guarantees are not improved by merely having a backup.
-Symlinked history DB/sidecar paths are refused; this is not a hostile-filesystem
+Existing nonregular history DB paths (including directories, FIFOs and
+symlinks) and symlinked sidecar paths are refused before opening SQLite; this is not a hostile-filesystem
 sandbox against concurrent parent-directory replacement.
 
 ## Restore and continue
