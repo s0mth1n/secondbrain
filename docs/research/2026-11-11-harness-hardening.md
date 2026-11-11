@@ -10,7 +10,7 @@ Hermes requires non-blocking `sync_turn`, but its current documentation example 
 
 ## Global-switch follow-up
 
-A focused review found that checking the global switch only in the command-hook dispatcher left direct Hermes calls active. The common context/recall/capture functions now honor `hooks: false` themselves. The Hermes adapter also rechecks the switch before each entry, including cached context and tool schemas/execution. Previously advertised remember tools cannot write while disabled. Tests cover environment and JSON-config switches with byte-for-byte vault snapshots. In-flight I/O cannot be retroactively cancelled; manual standalone CLI/store operations are independent of the hook/provider switch.
+A focused review found that checking the global switch only in the command-hook dispatcher left direct Hermes calls active. The common context/recall/capture functions now honor `hooks: false` themselves. The Hermes adapter also rechecks the switch before each entry, including cached context and tool schemas/execution. Previously advertised remember tools cannot write while disabled. Tests cover environment and JSON-config switches with byte-for-byte vault snapshots. In-flight I/O cannot be retroactively cancelled; explicit MCP tools and manual standalone CLI/store operations are independent of the automatic hook/Hermes-provider switch. It is not a universal memory kill switch.
 
 ## Validation
 

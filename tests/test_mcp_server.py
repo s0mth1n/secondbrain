@@ -243,3 +243,32 @@ class ToolRoundTripTests(McpServerMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ExplicitMcpSwitchScopeTests(McpServerMixin, unittest.TestCase):
+    """Automatic-hook switches are not an access lock on explicit MCP tools."""
+    def setUp(self):
+        from unittest.mock import patch
+        self.switch = patch.dict(os.environ, {"SB_HOOKS": "0", "SB_CAPTURE": "0"})
+        self.switch.start()
+        super().setUp()
+
+    def tearDown(self):
+        try:
+            super().tearDown()
+        finally:
+            self.switch.stop()
+
+    def test_explicit_mcp_capture_and_search_remain_available(self):
+        d = self.vault / ".secondbrain"
+        d.mkdir(exist_ok=True)
+        (d / "harness.json").write_text(json.dumps({"hooks": False, "capture": False}))
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        note, error = self.call_tool("memory_capture", {"type": "lesson", "slug": "explicit-mcp",
+                                                       "title": "Explicit MCP capture",
+                                                       "body": "A deliberate memory tool call remains available."})
+        self.assertFalse(error)
+        self.assertTrue((self.vault / note["path"]).exists())
+        hits, error = self.call_tool("memory_search", {"query": "Explicit MCP capture"})
+        self.assertFalse(error)
+        self.assertIn(note["path"], [row["path"] for row in hits])

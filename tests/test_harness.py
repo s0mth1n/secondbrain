@@ -436,6 +436,24 @@ class CaptureOptOutTests(VaultCase):
         self.assertEqual(state.get("last_prompt", ""), "")
         self.assertIn("last_prompt_hash", state)
 
+    def test_capture_off_is_not_immediate_erasure_of_dormant_state(self):
+        import time
+        from unittest.mock import patch
+        for sid in ("active", "dormant"):
+            self.h.handle(self.h.normalize({"session_id": sid, "prompt": "private " + sid},
+                                          "codex", "prompt"), str(self.vault))
+        dormant = Path(self.h._state_path(str(self.vault), "dormant", "codex"))
+        with patch.dict(os.environ, {"SB_CAPTURE": "0"}):
+            self.h.handle(self.h.normalize({"session_id": "active"}, "codex", "turn_end"),
+                          str(self.vault))
+            self.assertEqual(self.h._load_state(str(self.vault), "active", "codex")["last_prompt"], "")
+            self.assertIn("private dormant", dormant.read_text())  # not an erasure switch
+            expired = time.time() - 15 * 86400
+            os.utime(dormant, (expired, expired))
+            self.h.handle(self.h.normalize({"session_id": "active"}, "codex", "session_start"),
+                          str(self.vault))
+            self.assertFalse(dormant.exists())  # expiry is checked at session start
+
     def test_state_files_are_private_even_under_permissive_umask(self):
         old = os.umask(0)
         try:
