@@ -265,3 +265,15 @@ metadata, not fact validity. The field does not change truth state, rank, or
 eligibility and is not parsed into an expiry decision; past, future and custom
 values are displayed as recorded. Missing values add no warning. Existing
 context limits still apply, so a bounded pack is not an inventory of all notes.
+
+Startup context rechecks the current bytes of the existing SQLite candidate set
+(up to 12 paths, each at most 1 MiB) before using cached excerpts. Missing,
+unsafe, oversized or invalid-UTF-8 selected sources are skipped. The selected
+read uses directory-relative no-follow opens and requires a regular file.
+Changed notes are rechecked for current project matching and explicit truth
+state; superseded notes move to the warning section and deprecated/custom
+states are not active context. Same-byte notes retain indexed metadata.
+This does not repair the index or discover newly eligible notes that the stale
+index did not select, and does not change search or per-turn recall. Filesystem
+fallback discovery is unchanged. Each read is one local snapshot, not an atomic
+multi-note or hostile-concurrent-writer guarantee; no edit time is fact validity.

@@ -115,6 +115,66 @@ class StartupEligibilityTests(unittest.TestCase):
                     if value.strip() and '<' not in value:
                         self.assertIn(value, text)
 
+    def test_stale_selected_index_rows_do_not_override_current_sources(self):
+        for path in (self.vault / 'brain/decisions').glob('*.md'):
+            path.unlink()
+        for change in ('deprecated', 'superseded', 'body', 'scope', 'deleted'):
+            with self.subTest(change=change):
+                self.write('source', 'active')
+                path = self.vault / 'brain/decisions/source.md'
+                self.build()
+                if change == 'deleted':
+                    path.unlink()
+                else:
+                    source = path.read_text()
+                    if change in ('deprecated', 'superseded'):
+                        source = source.replace('truth_state: active', 'truth_state: ' + change)
+                    elif change == 'scope':
+                        source = source.replace('aster', 'different-project').replace('Aster', 'Other')
+                    else:
+                        source = source.replace('EvidenceMarkersource', 'NewSourceMarker')
+                    path.write_text(source)
+                with self.scoped():
+                    text = self.ctx.assemble_context('aster', 'generic', max_tokens=5000)
+                if change in ('deprecated', 'scope', 'deleted', 'body'):
+                    self.assertNotIn('EvidenceMarkersource', text)
+                if change == 'body': self.assertIn('NewSourceMarker', text)
+                if change == 'superseded':
+                    self.assertIn('[SUPERSEDED]', text)
+                    self.assertNotIn('### Active Architectural Decisions', text)
+
+    def test_selected_source_read_limits_and_path_refusals(self):
+        for path in (self.vault / 'brain/decisions').glob('*.md'):
+            path.unlink()
+        for kind in ('file-link', 'directory-link', 'fifo', 'oversize', 'invalid-utf8', 'traversal'):
+            with self.subTest(kind=kind):
+                source = self.vault / 'brain/decisions/source.md'
+                if source.exists() or source.is_symlink(): source.unlink()
+                self.write('source', 'active')
+                self.build()
+                outside = self.vault.parent / (self.vault.name + '-outside')
+                outside.mkdir(exist_ok=True)
+                outside_note = outside / 'outside.md'
+                outside_note.write_text('OutsideShouldNeverAppear')
+                if kind == 'file-link':
+                    source.unlink(); source.symlink_to(outside_note)
+                elif kind == 'directory-link':
+                    source.unlink(); source.parent.rmdir(); source.parent.symlink_to(outside)
+                elif kind == 'fifo':
+                    source.unlink(); os.mkfifo(source)
+                elif kind == 'oversize': source.write_bytes(b'x' * (self.ctx.STARTUP_NOTE_MAX_BYTES + 1))
+                elif kind == 'invalid-utf8': source.write_bytes(b'\xff')
+                else:
+                    with sqlite3.connect(self.vault / '.secondbrain/vault.fts5.db') as conn:
+                        conn.execute("UPDATE vault SET path='../outside-aster.md'")
+                with self.scoped():
+                    active, old = self.ctx.get_scoped_knowledge('aster')
+                self.assertEqual((active, old), ([], []))
+                if source.parent.is_symlink():
+                    source.parent.unlink(); source.parent.mkdir()
+                elif source.exists() or source.is_symlink(): source.unlink()
+                outside_note.unlink(); outside.rmdir()
+
     def test_without_index(self):
         self.assert_eligibility()
 

@@ -15,6 +15,7 @@ import glob
 import json
 import re
 import sqlite3
+import stat
 import argparse
 import subprocess
 from datetime import datetime, timezone
@@ -106,6 +107,60 @@ def get_project_capsule(project_name: str) -> str:
     return ""
 
 
+# Startup validates at most the index's existing 12 discovered candidates.
+# A selected note is read once, up to 1 MiB. This is not index repair or a
+# promise to discover newly eligible notes absent from that candidate set.
+STARTUP_NOTE_MAX_BYTES = 1024 * 1024
+
+
+def _read_startup_note(rel_path):
+    parts = Path(rel_path).parts
+    if (not parts or parts[0] != "brain" or os.path.isabs(rel_path)
+            or any(p in (".", "..") or p.startswith(".") for p in parts)
+            or not rel_path.endswith(".md")):
+        raise OSError("invalid startup note path")
+    dfd = os.open(VAULT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     dir_fd=dfd)
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise OSError("startup note is not regular")
+            data = stream.read(STARTUP_NOTE_MAX_BYTES + 1)
+            if len(data) > STARTUP_NOTE_MAX_BYTES:
+                raise OSError("startup note exceeds byte limit")
+            return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    finally:
+        os.close(dfd)
+
+
+def _changed_startup_note(content, rel_path, project_names):
+    """Re-evaluate changed source metadata, never infer validity from time."""
+    fm_match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+    fm = fm_match.group(1) if fm_match else ""
+    def scalar(field, default=""):
+        m = re.search(rf"^{field}:[ \t]*(.*)$", fm, re.MULTILINE)
+        return m.group(1).strip().strip("\"'") if m else default
+    title = scalar("title", Path(rel_path).stem)
+    tags_m = re.search(r"^tags:[ \t]*(.*(?:\n[ \t]+[^\n]*)*)", fm, re.MULTILINE)
+    fields = (rel_path, title, scalar("scope"), tags_m.group(1) if tags_m else "")
+    if not any(p in value.lower().replace("_", "-")
+               for p in project_names for value in fields):
+        return None
+    body = content[fm_match.end():] if fm_match else content
+    lines = [line.strip() for line in body.splitlines()
+             if line.strip() and not line.startswith("#")]
+    return {"file": rel_path, "title": title,
+            "truth_state": scalar("truth_state", "active").lower(),
+            "stale_after": scalar("stale_after"),
+            "excerpt": " ".join(lines[:3])[:250]}
+
+
 def get_scoped_knowledge(project_name: str, max_items: int = 3):
     """
     Finds active decisions and lessons matching project_name in scope or tags.
@@ -136,7 +191,20 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
             conn.close()
 
             for r in rows:
-                content = r["content"]
+                try:
+                    content = _read_startup_note(r["path"])
+                except (OSError, UnicodeError, ValueError):
+                    continue
+                if content != r["content"]:
+                    current = _changed_startup_note(content, r["path"],
+                                                    (proj_lower, base_proj))
+                    if current is not None:
+                        state = current["truth_state"]
+                        if state == "superseded":
+                            superseded_notes.append(current)
+                        elif state in ("active", "current", ""):
+                            active_notes.append(current)
+                    continue
                 fm_match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
                 body = content[fm_match.end():].strip() if fm_match else content
                 summary_lines = []
