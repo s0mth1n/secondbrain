@@ -221,3 +221,10 @@ This is a raw-capture boundary, not a claim that every hook or vault operation i
 symlink-safe. Other hook-state, log, checkpoint and maintenance paths are separate;
 in particular a symlinked `.secondbrain` can still affect generic hook state or
 logging before/after a refused capture. No whole-hook no-outside-write claim is made.
+
+Raw capture append also refuses a nonempty current daily JSONL file whose last
+byte is not a newline, including a complete JSON record with no trailing newline.
+It raises before retry acknowledgement or append and preserves every old byte;
+it never silently truncates a torn tail or glues a new capture to it. Inspect and
+repair the local file explicitly before retrying. Framed malformed older lines
+retain the existing reader behavior (skipped), not a new whole-file validity claim.

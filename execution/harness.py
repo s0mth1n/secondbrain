@@ -549,6 +549,12 @@ def _capture_regular(dfd, name, flags=os.O_RDONLY):
     return fd
 
 
+def _require_capture_frame(fd):
+    size = os.fstat(fd).st_size
+    if size and os.pread(fd, 1, size - 1) != b"\n":
+        raise ValueError("unframed capture tail; inspect locally before retrying")
+
+
 def _capture_records(dfd, days=None):
     names = sorted(n for n in os.listdir(dfd) if n.endswith(".jsonl"))
     if days:
@@ -605,9 +611,20 @@ def capture(vault, harness, session_id, project, prompt="", assistant="", kind="
            "project": project, "kind": kind, "prompt": prompt, "assistant": assistant,
            "trust": "raw-unreviewed", "capture_limits": limits}
     with _capture_fds(vault, create=True, locked=True) as dfd:
+        name = now.strftime("%Y-%m-%d") + ".jsonl"
+        # A torn or externally supplied unterminated line must never absorb a
+        # new record while we return an ID the iterator cannot retrieve.
+        try:
+            existing = _capture_regular(dfd, name)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                _require_capture_frame(existing)
+            finally:
+                os.close(existing)
         if cid in {r.get("id") for r in _capture_records(dfd, days=2)}:
             return cid
-        name = now.strftime("%Y-%m-%d") + ".jsonl"
         payload = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
         total = today = 0
         for entry in os.listdir(dfd):
@@ -625,8 +642,9 @@ def capture(vault, harness, session_id, project, prompt="", assistant="", kind="
                 or total + len(payload) > cfg["max_captures_total_bytes"]):
             _log(vault, "capture skipped: size cap reached (sb captures prune)")
             return None
-        fd = _capture_regular(dfd, name, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        fd = _capture_regular(dfd, name, os.O_RDWR | os.O_APPEND | os.O_CREAT)
         try:
+            _require_capture_frame(fd)
             with os.fdopen(fd, "ab", closefd=False) as stream:
                 stream.write(payload)
         finally:
