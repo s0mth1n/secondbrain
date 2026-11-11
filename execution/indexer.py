@@ -12,6 +12,7 @@ Features:
 import os
 import re
 import sqlite3
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -410,10 +411,70 @@ def _init_schema(conn: sqlite3.Connection):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_nodes_plane ON nodes(plane);")
 
 
+def normalize_note_relpath(path: str, vault_path: str) -> Optional[str]:
+    """Canonical vault-relative form of a user-supplied note path, or None
+    when it is not a safe indexed in-vault path.
+
+    Accepts absolute in-vault paths, canonical relative paths, and equivalent
+    forms such as './brain/notes/a.md' or 'brain/notes/../notes/a.md' so the
+    SQL path equality used by delete/upsert matches the canonical rows
+    written by rebuild. Lexical only: the file need not exist.
+    """
+    vault_path = os.path.abspath(vault_path)
+    if os.path.isabs(path):
+        try:
+            real = os.path.realpath(path)
+            vault_real = os.path.realpath(vault_path)
+            if os.path.commonpath((real, vault_real)) != vault_real:
+                return None
+            rel = os.path.relpath(real, vault_real)
+        except ValueError:
+            return None
+    else:
+        rel = os.path.normpath(path)
+    if os.path.isabs(rel) or rel in (".", "..") or rel.startswith(".." + os.sep):
+        return None
+    rel = rel.replace(os.sep, "/")
+    if not is_indexed_relpath(rel):
+        return None
+    return rel
+
+
 def delete_note(conn: sqlite3.Connection, rel_path: str):
     conn.execute("DELETE FROM vault WHERE path = ?", (rel_path,))
     conn.execute("DELETE FROM edges WHERE source_path = ? OR target_path = ?", (rel_path, rel_path))
     conn.execute("DELETE FROM nodes WHERE path = ?", (rel_path,))
+
+
+def _stat_signature(filepath: str) -> Tuple[int, int, int, float]:
+    """Identity tuple for one exact state of a note file.
+
+    st_ino changes on os.replace (store's atomic write), st_mtime_ns/st_size
+    catch in-place rewrites; st_mtime preserves the stored mtime semantics.
+    """
+    st = os.stat(filepath)
+    return (st.st_ino, st.st_mtime_ns, st.st_size, st.st_mtime)
+
+
+class _StaleSnapshot(Exception):
+    """The note file changed between the read snapshot and the index write."""
+
+
+class StaleSnapshotError(RuntimeError):
+    """The note file changed through every verified upsert attempt.
+
+    Surfaced to callers instead of silently skipping: an incremental CLI
+    upsert exits nonzero so callers (store._fts_upsert) can fall back to a
+    rebuild, and a rebuild aborts and rolls back, preserving the prior
+    index, rather than reporting success over partial tables. Plain
+    filesystem edits have no owning writer whose upsert lands last, so a
+    skip cannot be treated as success.
+    """
+
+
+# Attempts to land one note's index rows on a coherent file snapshot before
+# leaving the write to the newest concurrent writer's own upsert.
+_UPSERT_SNAPSHOT_ATTEMPTS = 4
 
 
 def upsert_note(conn: sqlite3.Connection, filepath: str, vault_path: str, slug_map: Optional[Dict[str, str]] = None):
@@ -430,16 +491,59 @@ def upsert_note(conn: sqlite3.Connection, filepath: str, vault_path: str, slug_m
     if not is_indexed_relpath(rel_path) or not os.path.isfile(filepath):
         return
 
-    try:
-        with open(filepath, "r", encoding="utf-8", errors="replace") as f:
-            raw = f.read(500_000)
-        mtime = os.path.getmtime(filepath)
-    except OSError:
-        return
+    # The file read/parse must commit the same file state it observed, or an
+    # older in-flight upsert overwrites a newer committed index row: a
+    # concurrent store.update_note writes the new file and commits its own
+    # upsert, then this stale reader's SQL would land on top of it. Parse
+    # outside any transaction (callers may hold their own), then serialize
+    # against other index writers with BEGIN IMMEDIATE and re-verify the file
+    # identity before writing; on a change, retry on a fresh snapshot.
+    for _attempt in range(_UPSERT_SNAPSHOT_ATTEMPTS):
+        try:
+            before = _stat_signature(filepath)
+            with open(filepath, "r", encoding="utf-8", errors="replace") as f:
+                raw = f.read(500_000)
+            snapshot = _stat_signature(filepath)
+        except OSError:
+            return
+        if before != snapshot:
+            continue  # replaced or rewritten mid-read; retry a clean read
 
-    title, note_type, truth_state, stale_after, plane, tags_list, links = parse_note_metadata(raw, rel_path, slug_map)
-    tags_str = " ".join(tags_list)
+        mtime = snapshot[3]
+        title, note_type, truth_state, stale_after, plane, tags_list, links = parse_note_metadata(raw, rel_path, slug_map)
+        tags_str = " ".join(tags_list)
 
+        own_txn = not conn.in_transaction
+        if own_txn:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            if _stat_signature(filepath) != snapshot:
+                raise _StaleSnapshot()
+            _upsert_note_rows(conn, rel_path, raw, mtime, title, note_type,
+                              truth_state, stale_after, plane, tags_str, links)
+            if own_txn:
+                conn.commit()
+            return
+        except _StaleSnapshot:
+            if own_txn and conn.in_transaction:
+                conn.rollback()
+            continue
+        except BaseException:
+            if own_txn and conn.in_transaction:
+                conn.rollback()
+            raise
+    raise StaleSnapshotError(
+        f"note kept changing through {_UPSERT_SNAPSHOT_ATTEMPTS} "
+        f"verified-write attempts; refusing to index an unverified "
+        f"snapshot: {rel_path}")
+
+
+def _upsert_note_rows(conn: sqlite3.Connection, rel_path: str, raw: str,
+                      mtime: float, title: str, note_type: str,
+                      truth_state: str, stale_after: str, plane: str,
+                      tags_str: str, links: List[dict]):
+    """SQL mutation for one verified note snapshot. Caller holds the write
+    serialization (BEGIN IMMEDIATE or an enclosing transaction)."""
     # Atomic upsert
     conn.execute("DELETE FROM vault WHERE path = ?", (rel_path,))
     conn.execute(
@@ -473,7 +577,10 @@ def rebuild_index(vault_path: str, db_path: str):
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     slug_map = build_slug_map(vault_path)
 
-    conn = sqlite3.connect(db_path)
+    # Generous busy timeout: a concurrent incremental upsert/delete holds the
+    # SQLite writer lock only for its brief verified-write window, and this
+    # rebuild in turn makes concurrent index writers wait rather than fail.
+    conn = sqlite3.connect(db_path, timeout=60)
     try:
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
@@ -518,34 +625,52 @@ def main():
     if args.upsert:
         slug_map = build_slug_map(vault)
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=60)
         init_db(conn)
         # See rebuild_index: dangling edges are audit data (ci-validate
         # check 10), never fatal. INSERT OR IGNORE does not suppress FK
         # violations, so enforcement stays off on the incremental paths.
         conn.execute("PRAGMA foreign_keys = OFF")
-        with conn:
-            upsert_note(conn, args.upsert, vault, slug_map)
+        try:
+            with conn:
+                upsert_note(conn, args.upsert, vault, slug_map)
+        except StaleSnapshotError as exc:
+            conn.close()
+            print(f"[ERROR] incremental upsert failed: {exc}", file=sys.stderr)
+            sys.exit(3)
         conn.close()
         rel = os.path.relpath(args.upsert, vault) if os.path.isabs(args.upsert) else args.upsert
         print(f"[OK] Incremental FTS & Graph upsert: {rel}")
     elif args.delete:
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path, timeout=60)
         init_db(conn)
         # See upsert: incremental path tolerates dangling edges; --rebuild
         # is the enforcing path.
         conn.execute("PRAGMA foreign_keys = OFF")
-        rel = os.path.relpath(args.delete, vault) if os.path.isabs(args.delete) else args.delete
+        # Canonicalize equivalent in-vault forms ('./x.md', 'a/../x.md',
+        # absolute) to the relative key rebuild wrote; a literal miss used
+        # to exit 0 while leaving the removed note searchable.
+        rel = normalize_note_relpath(args.delete, vault)
+        if rel is None:
+            conn.close()
+            print(f"[ERROR] not a safe indexed in-vault note path: {args.delete}",
+                  file=sys.stderr)
+            sys.exit(2)
         with conn:
             delete_note(conn, rel)
         conn.close()
         print(f"[OK] Incremental FTS & Graph delete: {rel}")
-    elif args.rebuild or not os.path.isfile(db_path):
-        rebuild_index(vault, db_path)
     else:
-        # Default action: quick hygiene rebuild
-        rebuild_index(vault, db_path)
+        # --rebuild, or the default hygiene rebuild. A note that keeps
+        # changing through every verified attempt aborts the rebuild; the
+        # transaction rolls back and the prior index stays in place.
+        try:
+            rebuild_index(vault, db_path)
+        except StaleSnapshotError as exc:
+            print(f"[ERROR] rebuild aborted, prior index preserved: {exc}",
+                  file=sys.stderr)
+            sys.exit(3)
 
 
 if __name__ == "__main__":
