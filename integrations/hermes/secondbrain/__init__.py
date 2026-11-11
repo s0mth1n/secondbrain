@@ -81,6 +81,7 @@ class SecondBrainProvider(MemoryProvider):
         self._primary = True
         self._start_ctx: Optional[str] = None
         self._thread: Optional[threading.Thread] = None
+        self._capture_lock = threading.Lock()
         self._home = ""
 
     # -- identity / availability ------------------------------------------
@@ -134,18 +135,31 @@ class SecondBrainProvider(MemoryProvider):
             try:
                 self._core.capture(self._vault, "hermes", sid, self._project,
                                    user_content or "", assistant_content or "", "turn")
-            except Exception:
-                pass
+            except Exception as exc:
+                self._core._log(self._vault, f"hermes capture error: {type(exc).__name__}")
 
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=5.0)
-        self._thread = spawn_context_thread(_work, name="secondbrain-sync")
-        self._thread.start()
+        # A local write normally finishes before the next turn. If it does not,
+        # skip rather than block the chat or grow an unbounded worker backlog.
+        # Guard the check AND start: concurrent callbacks must share one slot.
+        skipped = False
+        try:
+            with self._capture_lock:
+                if self._thread and self._thread.is_alive():
+                    skipped = True
+                else:
+                    self._thread = spawn_context_thread(_work, name="secondbrain-sync")
+                    self._thread.start()
+        except Exception as exc:
+            self._core._log(self._vault, f"hermes worker error: {type(exc).__name__}")
+        if skipped:
+            self._core._log(self._vault, "hermes capture skipped: worker busy")
 
     def on_session_end(self, messages: list) -> None:
         if not (self._core and self._primary):
             return
-        self._drain()  # finish queued turn captures first so the marker is last
+        if not self._drain():  # do not write an out-of-order end marker
+            self._core._log(self._vault, "hermes session_end skipped: worker busy")
+            return
         try:
             self._core.capture(self._vault, "hermes", self._session, self._project,
                                kind="session_end")
@@ -155,14 +169,16 @@ class SecondBrainProvider(MemoryProvider):
     def on_session_switch(self, new_session_id: str, **kwargs) -> None:
         self._session = new_session_id
 
-    def _drain(self) -> None:
+    def _drain(self) -> bool:
         t = self._thread
         if t and t.is_alive():
             t.join(timeout=5.0)
+        return not (t and t.is_alive())
 
     def shutdown(self) -> None:
-        # Capture is best-effort: a turn still running after 5s is dropped, not blocked on.
-        self._drain()
+        # A daemon can still finish after the timeout; process exit may lose it.
+        if not self._drain() and self._core:
+            self._core._log(self._vault, "hermes shutdown: capture still running after timeout")
 
     # -- tools ---------------------------------------------------------------
     def get_tool_schemas(self) -> list:

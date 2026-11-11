@@ -56,6 +56,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -281,11 +282,18 @@ def _load_state(vault, session_id):
 
 def _save_state(vault, session_id, state):
     path = _state_path(vault, session_id)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    # mkstemp is exclusive and 0600 regardless of umask. Replacing also fixes
+    # permissions of state files created by older versions with open(..., "w").
+    fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def _prune_state(vault, max_age_days=14):
@@ -526,6 +534,15 @@ def handle(env, vault=None):
     project = project_name(env["cwd"]) if env["cwd"] else "secondbrain"
     ev = env["event"]
 
+    if not cfg["capture"]:
+        # Capture opt-out also covers the prompt fallback, not only JSONL turns.
+        # Clear this session's older fallback on the next event, even if the
+        # prompt hash is unchanged. Prior capture files are not deleted here.
+        st = _load_state(vault, sid)
+        if st.get("last_prompt"):
+            st["last_prompt"] = ""
+            _save_state(vault, sid, st)
+
     if ev == "session_start":
         result["context"] = build_start_context(vault, env["cwd"], cfg, agent=env["harness"])
         st = _load_state(vault, sid)
@@ -539,7 +556,8 @@ def handle(env, vault=None):
         if prompt and st.get("last_prompt_hash") != h:   # once per distinct prompt
             # Never persist raw prompt text: state keeps only a bounded, redacted
             # fallback (used if the turn-end payload lacks the prompt).
-            safe = _clip(redact(_safe_head(prompt, STATE_PROMPT_MAX)), STATE_PROMPT_MAX)
+            safe = (_clip(redact(_safe_head(prompt, STATE_PROMPT_MAX)), STATE_PROMPT_MAX)
+                    if cfg["capture"] else "")
             st.update({"last_prompt": safe, "last_prompt_hash": h, "turn_assistant": ""})
             _save_state(vault, sid, st)
             result["context"] = recall(vault, prompt, cfg)

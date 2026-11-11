@@ -206,6 +206,54 @@ class BridgeTests(VaultCase):
         self.assertEqual(self.h.prune_captures(str(self.vault), days=-1), [name])
 
 
+class CaptureOptOutTests(VaultCase):
+    def test_capture_off_does_not_persist_prompt_text(self):
+        from unittest.mock import patch
+        private = "arbitrary private phrase with no token shape"
+        for via in ("env", "config"):
+            with self.subTest(via=via):
+                sid = "opt-out-" + via
+                if via == "config":
+                    d = self.vault / ".secondbrain"
+                    d.mkdir(exist_ok=True)
+                    (d / "harness.json").write_text(json.dumps({"capture": False}))
+                with patch.dict(os.environ, {"SB_CAPTURE": "0"} if via == "env" else {}, clear=False):
+                    self.h.handle(self.h.normalize({"session_id": sid, "prompt": private},
+                                                  "codex", "UserPromptSubmit"), str(self.vault))
+                    self.h.handle(self.h.normalize({"session_id": sid,
+                                                  "last_assistant_message": private},
+                                                  "codex", "Stop"), str(self.vault))
+                files = [p for p in (self.vault / ".secondbrain").rglob("*") if p.is_file()]
+                self.assertTrue(files)  # opt-out still allows non-content bookkeeping
+                self.assertTrue(all(private.encode() not in p.read_bytes() for p in files))
+                self.assertEqual(self.captures(), [])
+
+    def test_disable_capture_scrubs_current_session_fallback_even_same_prompt(self):
+        from unittest.mock import patch
+        raw = {"session_id": "switch", "prompt": "personal text not a shaped secret"}
+        event = self.h.normalize(raw, "codex", "UserPromptSubmit")
+        self.h.handle(event, str(self.vault))
+        self.assertEqual(self.h._load_state(str(self.vault), "switch")["last_prompt"], raw["prompt"])
+        with patch.dict(os.environ, {"SB_CAPTURE": "0"}):
+            self.h.handle(event, str(self.vault))  # unchanged hash must not skip scrubbing
+        state = self.h._load_state(str(self.vault), "switch")
+        self.assertEqual(state.get("last_prompt", ""), "")
+        self.assertIn("last_prompt_hash", state)
+
+    def test_state_files_are_private_even_under_permissive_umask(self):
+        old = os.umask(0)
+        try:
+            self.h._save_state(str(self.vault), "perms", {"last_prompt": "personal"})
+            path = Path(self.h._state_path(str(self.vault), "perms"))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(list(path.parent.glob("*.tmp")))
+            path.chmod(0o644)  # migration of a previously permissive state file
+            self.h._save_state(str(self.vault), "perms", {"last_prompt": "personal revised"})
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        finally:
+            os.umask(old)
+
+
 class BoundaryTests(VaultCase):
     def stop(self, sid, text, **kw):
         return self.hook("codex", {"hook_event_name": "Stop", "session_id": sid,
@@ -536,6 +584,91 @@ class HermesProviderTests(VaultCase):
         prov.sync_turn("x", "y", session_id="bg")          # a failing capture never raises into Hermes
         prov.shutdown()
         prov.on_session_end([])
+
+    def test_slow_capture_does_not_block_next_turn_or_spawn_more_workers(self):
+        import threading, time
+        plugin = self.load_provider()
+        prov = plugin.SecondBrainProvider()
+        prov.initialize("busy", cwd=str(self.vault))
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def slow(*args, **kwargs):
+            calls.append((args, kwargs))
+            entered.set()
+            release.wait(6)
+        prov._core.capture = slow
+        prov.sync_turn("first private prompt", "first reply")
+        self.assertTrue(entered.wait(2))
+        first = prov._thread
+        timer = threading.Timer(0.4, release.set)
+        timer.start()
+        try:
+            start = time.monotonic()
+            prov.sync_turn("second private prompt", "second reply")
+            self.assertLess(time.monotonic() - start, 0.2)
+            self.assertIs(prov._thread, first)
+            self.assertEqual(len(calls), 1)
+        finally:
+            release.set()
+            timer.join()
+            prov.shutdown()
+        text = (self.vault / ".secondbrain" / "hook.log").read_text()
+        self.assertIn("busy", text)
+        self.assertNotIn("private prompt", text)
+        self.assertNotIn("reply", text)
+        prov.sync_turn("third", "third reply")
+        prov.shutdown()
+        self.assertEqual(len(calls), 2)  # future turns recover once worker finishes
+
+    def test_concurrent_sync_calls_keep_at_most_one_worker(self):
+        import threading
+        plugin = self.load_provider()
+        prov = plugin.SecondBrainProvider()
+        prov.initialize("race", cwd=str(self.vault))
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+        def slow(*args, **kwargs):
+            calls.append(args)
+            entered.set()
+            release.wait(6)
+        prov._core.capture = slow
+        prov.sync_turn("first", "reply")
+        self.assertTrue(entered.wait(2))
+        barrier = threading.Barrier(9)
+        def submit(i):
+            barrier.wait()
+            prov.sync_turn("prompt " + str(i), "reply")
+        workers = [threading.Thread(target=submit, args=(i,)) for i in range(8)]
+        for t in workers: t.start()
+        try:
+            barrier.wait()
+            for t in workers: t.join(1)
+            self.assertTrue(all(not t.is_alive() for t in workers))
+            self.assertEqual(len(calls), 1)
+        finally:
+            release.set()
+            for t in workers: t.join(7)
+            prov.shutdown()
+
+    def test_busy_worker_timeout_does_not_write_early_end_marker(self):
+        plugin = self.load_provider()
+        prov = plugin.SecondBrainProvider()
+        prov.initialize("timeout", cwd=str(self.vault))
+        calls = []
+        prov._core.capture = lambda *a, **k: calls.append((a, k))
+        class StillBusy:
+            def is_alive(self): return True
+            def join(self, timeout): self.timeout = timeout
+        busy = StillBusy()
+        prov._thread = busy
+        prov.on_session_end([])
+        self.assertEqual(busy.timeout, 5.0)
+        self.assertEqual(calls, [])
+        prov.shutdown()
+        log = (self.vault / ".secondbrain" / "hook.log").read_text()
+        self.assertIn("session_end skipped", log)
+        self.assertIn("shutdown", log)
+        self.assertIn("still running", log)
 
     def test_provider_lifecycle_with_stand_in_abc(self):
         self.lifecycle(self.load_provider())

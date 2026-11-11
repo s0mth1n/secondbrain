@@ -30,6 +30,8 @@ tools it may or may not call. Hooks run whether or not the model remembers to.
 - Nothing in the bridge runs `git`. Nothing writes under `brain/` on its own.
 - Recalled and startup text is labelled reference data, not instructions.
 - Kill switches: `SB_HOOKS=0`, `SB_CAPTURE=0`, `SB_RECALL=0`, or `.secondbrain/harness.json` (`hooks`, `capture`, `recall`, `context_max_tokens`, `recall_limit`, `retention_days`, ...).
+- `SB_CAPTURE=0` (or `capture: false` in `harness.json`) also disables the on-disk prompt fallback. The next event clears that session's old fallback, even when the prompt is unchanged. Recall can still use the prompt in memory; only its hash is kept for deduplication. This is not an erasure command: prior capture files and other sessions' old state are not deleted. `SB_HOOKS=0` does no state cleanup because it disables the bridge entirely.
+- Hook-state files are atomically replaced with mode 0600, including files made by older versions with wider permissions. State in inactive sessions is not rewritten until they are used again.
 - Hooks fail open: any error is logged to `.secondbrain/hook.log` and the harness gets an empty result.
 
 ## Adapters
@@ -85,7 +87,7 @@ Also tested: capture boundaries (secret split at the truncation point, 1.6 MB in
 NOT verified: behavior inside an installed Codex, Antigravity or Hermes client, on a phone, or `agy plugin validate --strict`
 (the `agy` binary was not available). Open points:
 - Antigravity is EXPERIMENTAL. Google publishes a schema for `plugin.json` only; hook output shapes are not schema-published and the docs show two `SessionStart` shapes (`systemMessage` object on /docs/hooks/, `userMessage` string on /docs/build-plugins/). Default `--format antigravity` uses the first; `antigravity-user` emits the second (edit `scripts/session-start.sh`). The installer needs `--experimental`.
-- Hermes capture runs on a daemon thread and is best-effort: a turn still running after 5 s at shutdown is dropped.
+- Hermes capture is single-flight and best-effort. `sync_turn` never joins the previous capture worker: a new turn is skipped with a fixed, content-free log entry if it is still busy. Concurrent callbacks cannot spawn a backlog. Session end and shutdown wait at most 5 s for the active worker. If it is still running, the end marker is skipped to avoid writing it before the turn. A daemon can finish after this timeout, but process exit can lose the unfinished capture. This is not a durable queue.
 - Codex requires you to trust the hooks in `/hooks` before they run. Antigravity may require enabling the plugin.
 - Hooks improve recall; they do not guarantee the model uses what was injected.
 - The Stop hook in Antigravity cannot capture the assistant reply.
@@ -95,6 +97,6 @@ NOT verified: behavior inside an installed Codex, Antigravity or Hermes client, 
 
 - `install.sh` still installs a git pre-commit hook and can overwrite an existing one. The harness bridge never touches git hooks.
 - The older inbox flow can auto-commit raw notes. Harness captures never commit: they stay as local, unreviewed files under `.secondbrain/` until an explicit `sb captures promote`.
-- Per-session hook state keeps only a hash and a bounded, redacted copy of the last prompt (never the raw prompt).
+- Per-session hook state keeps a hash and, only while capture is enabled, a bounded, redacted copy of the last prompt (never an unbounded raw prompt). With capture disabled no prompt text is saved to state.
 - `update` now rejects an empty `expected_revision` (CLI, MCP and API) instead of skipping the revision check.
 - `execution/agy-proxy.py` predates this work and is not part of the integration or any install step.
