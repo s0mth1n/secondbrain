@@ -103,9 +103,14 @@ class SecondBrainProvider(MemoryProvider):
             self._core, self._store = _load_core(self._vault)
             self._project = self._core.project_name(cwd) if cwd else "secondbrain"
 
+    def _hooks_enabled(self) -> bool:
+        # Recheck on each entry, including cached context and tools: the global
+        # switch must work after initialization, not just for command hooks.
+        return bool(self._core and self._core.load_config(self._vault)["hooks"])
+
     # -- startup context (static for the session) --------------------------
     def system_prompt_block(self) -> str:
-        if not (self._core and self._primary):
+        if not (self._hooks_enabled() and self._primary):
             return ""
         if self._start_ctx is None:
             try:
@@ -117,7 +122,7 @@ class SecondBrainProvider(MemoryProvider):
 
     # -- recall -------------------------------------------------------------
     def prefetch(self, query: str, *, session_id: str = "") -> str:
-        if not (self._core and self._primary):
+        if not (self._hooks_enabled() and self._primary):
             return ""
         try:
             return self._core.recall(self._vault, query)
@@ -127,7 +132,7 @@ class SecondBrainProvider(MemoryProvider):
     # -- capture (non-blocking, raw/unreviewed only) -------------------------
     def sync_turn(self, user_content: str, assistant_content: str, *,
                   session_id: str = "", messages: Optional[list] = None, **_: Any) -> None:
-        if not (self._core and self._primary):
+        if not (self._hooks_enabled() and self._primary):
             return
         sid = session_id or self._session
 
@@ -155,7 +160,7 @@ class SecondBrainProvider(MemoryProvider):
             self._core._log(self._vault, "hermes capture skipped: worker busy")
 
     def on_session_end(self, messages: list) -> None:
-        if not (self._core and self._primary):
+        if not (self._hooks_enabled() and self._primary):
             return
         if not self._drain():  # do not write an out-of-order end marker
             self._core._log(self._vault, "hermes session_end skipped: worker busy")
@@ -176,12 +181,16 @@ class SecondBrainProvider(MemoryProvider):
         return not (t and t.is_alive())
 
     def shutdown(self) -> None:
+        if not self._hooks_enabled():
+            return
         # A daemon can still finish after the timeout; process exit may lose it.
         if not self._drain() and self._core:
             self._core._log(self._vault, "hermes shutdown: capture still running after timeout")
 
     # -- tools ---------------------------------------------------------------
     def get_tool_schemas(self) -> list:
+        if not self._hooks_enabled():
+            return []
         return [
             {"name": "secondbrain_search",
              "description": "Search the user's curated notes (decisions, lessons, notes).",
@@ -202,6 +211,8 @@ class SecondBrainProvider(MemoryProvider):
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         if not self._core:
             return json.dumps({"error": "secondbrain vault not found"})
+        if not self._hooks_enabled():
+            return json.dumps({"error": "secondbrain hooks disabled"})
         try:
             if tool_name == "secondbrain_search":
                 import subprocess

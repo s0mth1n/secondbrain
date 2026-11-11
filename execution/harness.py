@@ -312,6 +312,8 @@ def _prune_state(vault, max_age_days=14):
 
 def build_start_context(vault, cwd="", cfg=None, agent="harness"):
     cfg = cfg or load_config(vault)
+    if not cfg["hooks"]:
+        return ""
     parts = [PROTOCOL]
     user_md = os.path.join(vault, "context", "user.md")
     if os.path.isfile(user_md) and cfg["user_context_chars"] > 0:
@@ -342,7 +344,7 @@ def _is_trivial(prompt, cfg):
 def recall(vault, prompt, cfg=None):
     """Curated-notes recall for a prompt. Never reads raw captures."""
     cfg = cfg or load_config(vault)
-    if not cfg["recall"] or _is_trivial(prompt, cfg):
+    if not cfg["hooks"] or not cfg["recall"] or _is_trivial(prompt, cfg):
         return ""
     # FTS5 chokes on punctuation; keep word tokens only.
     words = re.findall(r"[A-Za-z0-9_]{3,}", prompt)[:12]
@@ -380,7 +382,7 @@ def captures_dir(vault):
 def capture(vault, harness, session_id, project, prompt="", assistant="", kind="turn", cfg=None):
     """Stage one raw capture. Idempotent per (session, prompt, assistant)."""
     cfg = cfg or load_config(vault)
-    if not cfg["capture"]:
+    if not cfg["hooks"] or not cfg["capture"]:
         return None
     lim = cfg["field_max_chars"]
     prompt = _clip(redact(_safe_head(prompt, 16 * lim)), lim)

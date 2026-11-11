@@ -8,6 +8,10 @@ Hook state previously used ordinary `open(..., "w")`, so its permissions depende
 
 Hermes requires non-blocking `sync_turn`, but its current documentation example joins the previous thread for up to five seconds. The earlier adapter followed that example, blocking a later callback and potentially leaving multiple workers if a write exceeded that wait. The adapter now uses one guarded worker slot: while busy, a later capture is skipped with a fixed diagnostic, not queued or waited on. This trades best-effort capture completeness for bounded work and prompt responsiveness. It is not durable delivery. Session end skips its marker if the turn is still running after the bounded drain wait; shutdown cannot cancel a running daemon.
 
+## Global-switch follow-up
+
+A focused review found that checking the global switch only in the command-hook dispatcher left direct Hermes calls active. The common context/recall/capture functions now honor `hooks: false` themselves. The Hermes adapter also rechecks the switch before each entry, including cached context and tool schemas/execution. Previously advertised remember tools cannot write while disabled. Tests cover environment and JSON-config switches with byte-for-byte vault snapshots. In-flight I/O cannot be retroactively cancelled; manual standalone CLI/store operations are independent of the hook/provider switch.
+
 ## Validation
 
 Regression tests cover:

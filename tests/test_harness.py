@@ -207,6 +207,25 @@ class BridgeTests(VaultCase):
 
 
 class CaptureOptOutTests(VaultCase):
+    def test_global_switch_also_blocks_direct_core_helpers(self):
+        from unittest.mock import patch
+        def snapshot():
+            return {str(p.relative_to(self.vault)): p.read_bytes()
+                    for p in self.vault.rglob("*") if p.is_file()}
+        for via in ("env", "config"):
+            with self.subTest(via=via):
+                if via == "config":
+                    d = self.vault / ".secondbrain"
+                    d.mkdir(exist_ok=True)
+                    (d / "harness.json").write_text(json.dumps({"hooks": False}))
+                with patch.dict(os.environ, {"SB_HOOKS": "0"} if via == "env" else {}):
+                    before = snapshot()
+                    self.assertEqual(self.h.build_start_context(str(self.vault)), "")
+                    self.assertEqual(self.h.recall(str(self.vault), "sqlite checkpoint question"), "")
+                    self.assertIsNone(self.h.capture(str(self.vault), "hermes", "off", "project",
+                                                     "private question", "private reply"))
+                    self.assertEqual(snapshot(), before)
+
     def test_capture_off_does_not_persist_prompt_text(self):
         from unittest.mock import patch
         private = "arbitrary private phrase with no token shape"
@@ -669,6 +688,39 @@ class HermesProviderTests(VaultCase):
         self.assertIn("session_end skipped", log)
         self.assertIn("shutdown", log)
         self.assertIn("still running", log)
+
+    def test_global_switch_blocks_all_provider_paths_and_cached_context(self):
+        from unittest.mock import patch
+        plugin = self.load_provider()
+        prov = plugin.SecondBrainProvider()
+        prov.initialize("global-off", cwd=str(self.vault))
+        prov._start_ctx = "previously cached private context"
+        def snapshot():
+            # execution is a fixture symlink; avoid following it into the source tree.
+            return {str(p.relative_to(self.vault)): p.read_bytes()
+                    for p in self.vault.rglob("*") if p.is_file()}
+        for via in ("env", "config"):
+            with self.subTest(via=via):
+                if via == "config":
+                    d = self.vault / ".secondbrain"
+                    d.mkdir(exist_ok=True)
+                    (d / "harness.json").write_text(json.dumps({"hooks": False}))
+                with patch.dict(os.environ, {"SB_HOOKS": "0"} if via == "env" else {}):
+                    before = snapshot()
+                    self.assertEqual(prov.system_prompt_block(), "")
+                    self.assertEqual(prov.prefetch("query about sqlite checkpointing"), "")
+                    self.assertEqual(prov.get_tool_schemas(), [])
+                    prov.sync_turn("private turn", "private reply")
+                    prov.on_session_end([])
+                    prov.shutdown()
+                    for tool, args in (("secondbrain_search", {"query": "sqlite"}),
+                                       ("secondbrain_read", {"path": "context/user.md"}),
+                                       ("secondbrain_remember", {"type": "lesson", "slug": "off",
+                                                                 "body": "must not be written"})):
+                        res = json.loads(prov.handle_tool_call(tool, args))
+                        self.assertIn("disabled", res.get("error", ""))
+                    self.assertIsNone(prov._thread)
+                    self.assertEqual(snapshot(), before)
 
     def test_provider_lifecycle_with_stand_in_abc(self):
         self.lifecycle(self.load_provider())
