@@ -89,6 +89,35 @@ class HermesAssertionTests(fixture.VaultCase):
                     self.assertIn('disabled',self.call(name)['error'])
                 self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
 
+    def test_owning_context_contract_mutation_gate(self):
+        mutation_names = {'assertion_subject','assertion_put','assertion_retract'}
+        # Owning API agent_context is optional: omission preserves primary.
+        # Explicit null/unknown values are not primary and must fail closed.
+        for context in ('subagent','cron','flush','unknown',None,'',False):
+            with self.subTest(context=context):
+                provider = self.plugin.SecondBrainProvider()
+                provider.initialize('context', cwd=str(self.vault), agent_context=context)
+                names={s['name'][len('secondbrain_'):] for s in provider.get_tool_schemas()}
+                self.assertFalse(names & mutation_names)
+                self.assertTrue({'assertion_evidence','assertion_get','assertion_validate'} <= names)
+                before={str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+                for name in mutation_names:
+                    result=json.loads(provider.handle_tool_call('secondbrain_'+name,{}))
+                    self.assertIn('require primary',result['error'])
+                self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
+                read=json.loads(provider.handle_tool_call('secondbrain_read',{'path':'brain/notes/source.md'}))
+                evidence=json.loads(provider.handle_tool_call('secondbrain_assertion_evidence',{'source_path':read['path'],'quote':'Runtime is Rust.','expected_revision':read['revision']}))
+                self.assertNotIn('error',evidence)
+                self.assertTrue(json.loads(provider.handle_tool_call('secondbrain_assertion_validate',{}))['valid'])
+                self.assertEqual(json.loads(provider.handle_tool_call('secondbrain_assertion_get',{}))['total_matching'],0)
+        primary = self.plugin.SecondBrainProvider()
+        primary.initialize('primary', cwd=str(self.vault), agent_context='primary')
+        for provider in (self.provider,primary):
+            names={s['name'][len('secondbrain_'):] for s in provider.get_tool_schemas()}
+            self.assertTrue(mutation_names <= names)
+        uninitialized=self.plugin.SecondBrainProvider()
+        self.assertIn('vault not found',json.loads(uninitialized.handle_tool_call('secondbrain_assertion_subject',{}))['error'])
+
     def test_explicit_vault_binding_does_not_use_mcp_global(self):
         import assertion_tools
         import mcp_server

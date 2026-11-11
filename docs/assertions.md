@@ -226,7 +226,12 @@ parameters share the authoritative MCP schema and explicit-vault dispatcher in
 Native errors follow the provider's JSON `error` contract, while MCP wraps the
 same domain failures with `isError`. Native default actor is `hermes`, MCP's is
 its configured `SB_ACTOR`; explicit actors have the same semantics. All native
-operations retain the provider's global hooks-disable gate. Existing MCP tools
+operations retain the provider's global hooks-disable gate. The owning Hermes
+API skips non-primary writes: subject/put/retract are hidden and refused for
+subagent/cron/flush and unknown or explicit null contexts. Omitted context is
+primary for backward compatibility with that optional lifecycle argument.
+Get/evidence/validate remain available (get/validate can create a store lock,
+not canonical events); legacy remember behavior is unchanged. Existing MCP tools
 remain explicit operations independent of that hooks switch.
 
 The bundled shared skill describes an explicit selected-curated-note proposal

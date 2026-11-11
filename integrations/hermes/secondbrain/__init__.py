@@ -266,6 +266,9 @@ class SecondBrainProvider(MemoryProvider):
                  "body": {"type": "string"}}, "required": ["type", "slug", "body"]}},
         ]
         for tool in self._assertion_tools.tool_schemas(prefix="secondbrain_"):
+            if not self._primary and tool["name"] in {
+                    "secondbrain_assertion_subject", "secondbrain_assertion_put", "secondbrain_assertion_retract"}:
+                continue
             schemas.append({"name": tool["name"], "description": tool["description"],
                             "parameters": tool["inputSchema"]})
         return schemas
@@ -280,6 +283,8 @@ class SecondBrainProvider(MemoryProvider):
                 name = tool_name[len("secondbrain_"):]
                 if name not in self._assertion_tools.ASSERTION_OPS:
                     return json.dumps({"error": f"unknown tool {tool_name}"})
+                if not self._primary and self._assertion_tools.ASSERTION_OPS[name] in {"subject", "assert", "retract"}:
+                    return json.dumps({"error": "assertion mutations require primary agent_context"})
                 try:
                     return json.dumps(self._assertion_tools.call(self._vault, name, args, "hermes"))
                 except self._assertion_tools.DOMAIN_ERRORS as exc:
