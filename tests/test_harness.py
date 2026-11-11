@@ -607,9 +607,10 @@ class InstallTests(VaultCase):
         stops = data["hooks"]["Stop"]
         self.assertEqual(sum(1 for g in stops for h in g["hooks"] if h.get("statusMessage") == "secondbrain"), 1)
         self.assertTrue(any(h.get("command") == "other.sh" for g in stops for h in g["hooks"]))
-        self.assertEqual(set(data["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop"})
+        self.assertEqual(set(data["hooks"]), {"SessionStart", "UserPromptSubmit", "Stop", "PreCompact"})
         self.assertTrue(list(tgt.glob("hooks.json.bak-*")))
         self.assertEqual(data["hooks"]["SessionStart"][0]["matcher"], "startup|resume|clear|compact")
+        self.assertEqual(data["hooks"]["PreCompact"][0]["matcher"], "manual|auto")
 
     def test_codex_refuses_invalid_json(self):
         tgt = Path(self.tmp.name) / "codex2"

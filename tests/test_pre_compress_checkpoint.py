@@ -308,6 +308,124 @@ class BridgeCheckpointTests(CheckpointCase):
         self.assertIn("removed: ckpt-", out.stdout)
         self.assertEqual(self.ckpt_files(), [])
 
+    PARTIAL = {"source": "codex-rollout", "complete": False,
+               "notes": ["torn final line dropped"]}
+    COMPLETE = {"source": "codex-rollout", "complete": True, "notes": []}
+
+    def status_recs(self, f):
+        return [r for r in self.records(f) if r["kind"] == "evidence_status"]
+
+    def test_partial_then_complete_appends_status_observation(self):
+        # QA repro: torn rollout archived partial evidence; after the tail was
+        # repaired the same messages parsed complete, but the marker stayed
+        # complete:false forever.
+        self.enable()
+        d1 = self.ckpt(MSGS, meta=dict(self.PARTIAL))
+        f = self.ckpt_files()[0]
+        prefix = f.read_bytes()
+        d2 = self.ckpt(MSGS, meta=dict(self.COMPLETE))
+        self.assertEqual(d2, d1)  # same archived evidence, same identity
+        raw = f.read_bytes()
+        self.assertTrue(raw.startswith(prefix))  # append-only; marker immutable
+        recs = self.records(f)
+        self.assertEqual(len([r for r in recs if r["kind"] == "checkpoint"]), 1)
+        self.assertEqual(len([r for r in recs if r["kind"] == "message"]), 2)
+        statuses = self.status_recs(f)
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(statuses[0]["id"], d1)
+        self.assertTrue(statuses[0]["evidence"]["complete"])
+        self.assertEqual(statuses[0]["evidence"]["notes"], [])
+        # Marker still carries its original observation (historical record).
+        mark = [r for r in recs if r["kind"] == "checkpoint"][0]
+        self.assertFalse(mark["evidence"]["complete"])
+        # Latest status wins in the parsed view.
+        _, _, status = self.h._parse_checkpoint_bytes(raw)
+        self.assertEqual(status[d1], {"complete": True, "notes": []})
+
+    def test_complete_then_partial_appends_status_observation(self):
+        # Reverse direction: a previously clean archive re-observed torn must
+        # not keep a stale optimistic complete:true status.
+        self.enable()
+        d1 = self.ckpt(MSGS, meta=dict(self.COMPLETE))
+        f = self.ckpt_files()[0]
+        d2 = self.ckpt(MSGS, meta=dict(self.PARTIAL))
+        self.assertEqual(d2, d1)
+        statuses = self.status_recs(f)
+        self.assertEqual(len(statuses), 1)
+        self.assertFalse(statuses[0]["evidence"]["complete"])
+        self.assertEqual(statuses[0]["evidence"]["notes"], ["torn final line dropped"])
+        _, _, status = self.h._parse_checkpoint_bytes(f.read_bytes())
+        self.assertEqual(status[d1], {"complete": False, "notes": ["torn final line dropped"]})
+
+    def test_identical_evidence_retry_is_byte_idempotent(self):
+        self.enable()
+        d1 = self.ckpt(MSGS, meta=dict(self.PARTIAL))
+        f = self.ckpt_files()[0]
+        before = f.read_bytes()
+        self.assertEqual(self.ckpt(MSGS, meta=dict(self.PARTIAL)), d1)
+        self.assertEqual(f.read_bytes(), before)  # no second observation
+        # A status observation followed by its own retry also writes nothing.
+        self.ckpt(MSGS, meta=dict(self.COMPLETE))
+        mid = f.read_bytes()
+        self.assertEqual(self.ckpt(MSGS, meta=dict(self.COMPLETE)), d1)
+        self.assertEqual(f.read_bytes(), mid)
+        self.assertEqual(len(self.status_recs(f)), 1)
+
+    def test_status_update_then_growth_appends_tail_with_fresh_marker(self):
+        self.enable()
+        m1, m2 = MSGS
+        d1 = self.ckpt([m1], meta=dict(self.PARTIAL))
+        self.ckpt([m1], meta=dict(self.COMPLETE))  # status observation only
+        d2 = self.ckpt([m1, m2], meta=dict(self.COMPLETE))  # grown transcript
+        self.assertNotEqual(d1, d2)
+        recs = self.records(self.ckpt_files()[0])
+        self.assertEqual([r["message"] for r in recs if r["kind"] == "message"], [m1, m2])
+        marks = [r for r in recs if r["kind"] == "checkpoint"]
+        self.assertEqual(len(marks), 2)
+        self.assertTrue(marks[-1]["evidence"]["complete"])
+        _, _, status = self.h._parse_checkpoint_bytes(self.ckpt_files()[0].read_bytes())
+        self.assertEqual(status[d1], {"complete": True, "notes": []})
+        self.assertEqual(status[d2], {"complete": True, "notes": []})
+
+    def test_status_update_then_divergence_starts_new_segment(self):
+        self.enable()
+        m1, m2 = MSGS
+        d1 = self.ckpt([m1, m2], meta=dict(self.PARTIAL))
+        self.ckpt([m1, m2], meta=dict(self.COMPLETE))
+        other = [{"role": "user", "content": "post-compaction tail"}]
+        d2 = self.ckpt(other, meta=dict(self.COMPLETE))
+        recs = self.records(self.ckpt_files()[0])
+        rows = [r for r in recs if r["kind"] == "message"]
+        self.assertEqual([(r["seg"], r["seq"]) for r in rows], [(0, 0), (0, 1), (1, 0)])
+        self.assertEqual(len(self.status_recs(self.ckpt_files()[0])), 1)
+        _, _, status = self.h._parse_checkpoint_bytes(self.ckpt_files()[0].read_bytes())
+        self.assertEqual(status[d1], {"complete": True, "notes": []})
+        self.assertEqual(status[d2], {"complete": True, "notes": []})
+
+    def test_status_update_counts_against_size_cap(self):
+        self.enable()
+        d1 = self.ckpt(MSGS, meta=dict(self.PARTIAL))
+        f = self.ckpt_files()[0]
+        cap = f.stat().st_size + 1  # any status record exceeds the session cap
+        with self.assertRaises(self.h.CheckpointError):
+            self.ckpt(MSGS, meta=dict(self.COMPLETE),
+                      cfg={**self.h.DEFAULTS, "hooks": True, "capture": True,
+                           "checkpoint": True, "max_checkpoint_session_bytes": cap})
+        self.assertEqual(self.status_recs(f), [])  # nothing appended
+        _, _, status = self.h._parse_checkpoint_bytes(f.read_bytes())
+        self.assertEqual(status[d1], {"complete": False,
+                                      "notes": ["torn final line dropped"]})
+
+    def test_no_meta_retry_unchanged(self):
+        # Hermes path (meta=None): digest retry stays a pure no-op.
+        self.enable()
+        d1 = self.ckpt(MSGS)
+        f = self.ckpt_files()[0]
+        before = f.read_bytes()
+        self.assertEqual(self.ckpt(MSGS), d1)
+        self.assertEqual(f.read_bytes(), before)
+        self.assertEqual(self.status_recs(f), [])
+
 
 class HermesProviderCheckpointTests(CheckpointCase):
     def load_provider(self):
