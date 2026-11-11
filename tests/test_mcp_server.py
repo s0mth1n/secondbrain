@@ -241,8 +241,6 @@ class ToolRoundTripTests(McpServerMixin, unittest.TestCase):
         self.assertFalse(is_error)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ExplicitMcpSwitchScopeTests(McpServerMixin, unittest.TestCase):
@@ -272,3 +270,7 @@ class ExplicitMcpSwitchScopeTests(McpServerMixin, unittest.TestCase):
         hits, error = self.call_tool("memory_search", {"query": "Explicit MCP capture"})
         self.assertFalse(error)
         self.assertIn(note["path"], [row["path"] for row in hits])
+
+
+if __name__ == "__main__":
+    unittest.main()
