@@ -252,3 +252,9 @@ A missing capture directory stays an effect-free empty result. Retention remains
 explicit and uses the existing filename/date cutoff; no automatic deletion is
 added. This does not change checkpoint retention or promotion/decision writers,
 and is not transactional deletion against arbitrary concurrent hostile writers.
+
+Direct transcript checkpoint creation now acquires its safe state/lock before
+creating or opening the checkpoint directory descriptor-relative. A linked state
+parent raises `CheckpointError` without first creating an outside directory.
+Existing checkpoint append/repair/fsync/verification behavior and opt-in gates
+are unchanged; this is not a new durability or all-operation safety guarantee.

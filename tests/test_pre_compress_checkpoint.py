@@ -146,6 +146,16 @@ class BridgeCheckpointTests(CheckpointCase):
         texts = [r["message"]["content"] for r in recs if r["kind"] == "message"]
         self.assertEqual(texts, ["first", "SECOND-MSG", "third"])
 
+    def test_symlinked_state_parent_refused_before_directory_creation(self):
+        outside = Path(self.tmp.name) / 'synthetic-other'
+        outside.mkdir()
+        (self.vault / '.secondbrain').symlink_to(outside, target_is_directory=True)
+        cfg = dict(self.h.DEFAULTS)
+        cfg['checkpoint'] = True
+        with self.assertRaises(self.h.CheckpointError):
+            self.h.checkpoint_transcript(str(self.vault), 'test', 's', 'p', MSGS, cfg=cfg)
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_symlinked_dir_refused(self):
         # QA repro #4: a symlinked checkpoint dir wrote outside the vault.
         self.enable()

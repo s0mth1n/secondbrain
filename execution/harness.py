@@ -803,6 +803,18 @@ def _scan_checkpoint_file(path):
     return _parse_checkpoint_bytes(data)
 
 
+@contextlib.contextmanager
+def _checkpoint_directory(vault):
+    # Bind safe state/lock before creating a child. No preliminary path-based
+    # mkdir/chmod can escape through a linked state parent.
+    try:
+        with _lock(vault, "checkpoints.lock"):
+            with _state_directory(vault, "transcript-checkpoints", create=True) as dfd:
+                yield dfd
+    except OSError as exc:
+        raise CheckpointError(f"checkpoint state refused: {type(exc).__name__}") from None
+
+
 def checkpoint_transcript(vault, harness, session_id, project, messages, *,
                           require_checkpoint=False, parent_session_id="", meta=None, cfg=None):
     """Archive pre-compression transcript evidence; return the checkpoint id.
@@ -822,140 +834,119 @@ def checkpoint_transcript(vault, harness, session_id, project, messages, *,
                               '"checkpoint": true in .secondbrain/harness.json')
     if not session_id:
         raise CheckpointError("missing session identity for transcript checkpoint")
-    root = state_dir(vault)
-    d = checkpoints_dir(vault)
-    if os.path.islink(d):
-        raise CheckpointError("checkpoint dir is a symlink; refusing to write outside the vault")
-    created_dir = not os.path.exists(d)
-    os.makedirs(d, mode=0o700, exist_ok=True)
-    if not os.path.realpath(d).startswith(os.path.realpath(root) + os.sep):
-        raise CheckpointError("checkpoint dir escapes the vault state dir")
-    if created_dir:
-        os.chmod(d, 0o700)
     path = _checkpoint_path(vault, harness, session_id)
     safe = [_redact_value(m) for m in (messages or []) if isinstance(m, dict)]
     digest = hashlib.sha256(_canonical_json(safe).encode("utf-8")).hexdigest()[:16]
-    with _lock(vault, "checkpoints.lock"):
-        # One no-follow dir fd + one no-follow regular-file fd cover repair,
-        # scan, append and verification: no path re-resolution between checks
-        # and use, and a symlinked dir or file is refused before any byte is
-        # read, written or truncated.
+    with _checkpoint_directory(vault) as dfd:
+        dst = os.fstat(dfd)
+        if not stat.S_ISDIR(dst.st_mode):
+            raise CheckpointError("checkpoint path is not a directory")
+        if dst.st_mode & 0o777 != 0o700:
+            os.fchmod(dfd, 0o700)  # tighten pre-existing loose dirs
+        name = os.path.basename(path)
         try:
-            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            fd = os.open(name, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                         0o600, dir_fd=dfd)
         except OSError as exc:
-            raise CheckpointError(f"checkpoint dir refused: {type(exc).__name__}")
+            raise CheckpointError(f"checkpoint file refused: {type(exc).__name__}")
         try:
-            dst = os.fstat(dfd)
-            if not stat.S_ISDIR(dst.st_mode):
-                raise CheckpointError("checkpoint path is not a directory")
-            if dst.st_mode & 0o777 != 0o700:
-                os.fchmod(dfd, 0o700)  # tighten pre-existing loose dirs
-            name = os.path.basename(path)
-            try:
-                fd = os.open(name, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
-                             0o600, dir_fd=dfd)
-            except OSError as exc:
-                raise CheckpointError(f"checkpoint file refused: {type(exc).__name__}")
-            try:
-                fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    raise CheckpointError("checkpoint file is not a regular file")
-                data = os.pread(fd, fst.st_size, 0) if fst.st_size else b""
-                if data and not data.endswith(b"\n"):
-                    # A crash before fsync left an uncommitted partial line:
-                    # truncate back to the last complete record, never glue.
-                    last = data.rfind(b"\n")
-                    data = data[:last + 1] if last >= 0 else b""
-                    os.ftruncate(fd, len(data))
-                    _log(vault, "checkpoint: dropped uncommitted torn tail")
-                markers, segments, status = _parse_checkpoint_bytes(data)
-                new_status = None
-                if digest in markers:
-                    if meta is None:
-                        return digest
-                    new_status = _evidence_projection(meta)
-                    if status.get(digest) == new_status:
-                        # Exact same evidence re-observed: no write at all.
-                        return digest
-                    # The same archived messages were re-observed with a
-                    # different completeness/notes (e.g. a torn rollout tail
-                    # later repaired, or a previously clean parse now torn).
-                    # Append an observation record; never rewrite the
-                    # acknowledged marker and never duplicate messages. The
-                    # marker's digest and the segment archive keep their
-                    # identity; the latest evidence_status is the current
-                    # status of that same archived evidence, not a claim
-                    # that earlier observations or content were lost.
-                    out = [{"kind": "evidence_status", "id": digest,
-                            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                            "evidence": meta}]
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise CheckpointError("checkpoint file is not a regular file")
+            data = os.pread(fd, fst.st_size, 0) if fst.st_size else b""
+            if data and not data.endswith(b"\n"):
+                # A crash before fsync left an uncommitted partial line:
+                # truncate back to the last complete record, never glue.
+                last = data.rfind(b"\n")
+                data = data[:last + 1] if last >= 0 else b""
+                os.ftruncate(fd, len(data))
+                _log(vault, "checkpoint: dropped uncommitted torn tail")
+            markers, segments, status = _parse_checkpoint_bytes(data)
+            new_status = None
+            if digest in markers:
+                if meta is None:
+                    return digest
+                new_status = _evidence_projection(meta)
+                if status.get(digest) == new_status:
+                    # Exact same evidence re-observed: no write at all.
+                    return digest
+                # The same archived messages were re-observed with a
+                # different completeness/notes (e.g. a torn rollout tail
+                # later repaired, or a previously clean parse now torn).
+                # Append an observation record; never rewrite the
+                # acknowledged marker and never duplicate messages. The
+                # marker's digest and the segment archive keep their
+                # identity; the latest evidence_status is the current
+                # status of that same archived evidence, not a claim
+                # that earlier observations or content were lost.
+                out = [{"kind": "evidence_status", "id": digest,
+                        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                        "evidence": meta}]
+            else:
+                current = max(segments) if segments else -1
+                base = segments.get(current, []) if current >= 0 else []
+                mds = [hashlib.sha256(_canonical_json(m).encode("utf-8")).hexdigest()[:16]
+                       for m in safe]
+                if current >= 0 and len(base) <= len(mds) and base == mds[:len(base)]:
+                    seg, start = current, len(base)  # grown transcript: append only the tail
                 else:
-                    current = max(segments) if segments else -1
-                    base = segments.get(current, []) if current >= 0 else []
-                    mds = [hashlib.sha256(_canonical_json(m).encode("utf-8")).hexdigest()[:16]
-                           for m in safe]
-                    if current >= 0 and len(base) <= len(mds) and base == mds[:len(base)]:
-                        seg, start = current, len(base)  # grown transcript: append only the tail
-                    else:
-                        seg, start = current + 1, 0      # divergent transcript: new segment
-                    out = [{"kind": "message", "seg": seg, "seq": start + i, "id": mid,
-                            "message": m}
-                           for i, (mid, m) in enumerate(zip(mds[start:], safe[start:]))]
-                    marker = {"kind": "checkpoint", "id": digest, "seg": seg,
-                              "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                              "harness": harness, "session_id": session_id, "project": project,
-                              "messages": len(safe), "require_checkpoint": bool(require_checkpoint),
-                              "trust": "raw-unreviewed"}
-                    if parent_session_id:
-                        marker["parent_session_id"] = parent_session_id
-                    if meta:
-                        # Parser-reported evidence provenance/completeness,
-                        # e.g. a partial Codex rollout parse. Metadata only:
-                        # the digest above covers messages, so identical
-                        # retries stay idempotent even when meta differs; a
-                        # later status change appends an evidence_status
-                        # record instead of rewriting this marker.
-                        marker["evidence"] = meta
-                    out.append(marker)
-                payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in out) + "\n"
-                           ).encode("utf-8")
-                total = 0
-                for n in os.listdir(dfd):
-                    try:
-                        nst = os.stat(n, dir_fd=dfd, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if stat.S_ISREG(nst.st_mode):
-                        total += nst.st_size
-                if (len(data) + len(payload) > cfg["max_checkpoint_session_bytes"]
-                        or total + len(payload) > cfg["max_checkpoints_total_bytes"]):
-                    raise CheckpointError(
-                        "checkpoint size cap reached; prune with `sb checkpoints prune`")
+                    seg, start = current + 1, 0      # divergent transcript: new segment
+                out = [{"kind": "message", "seg": seg, "seq": start + i, "id": mid,
+                        "message": m}
+                       for i, (mid, m) in enumerate(zip(mds[start:], safe[start:]))]
+                marker = {"kind": "checkpoint", "id": digest, "seg": seg,
+                          "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                          "harness": harness, "session_id": session_id, "project": project,
+                          "messages": len(safe), "require_checkpoint": bool(require_checkpoint),
+                          "trust": "raw-unreviewed"}
+                if parent_session_id:
+                    marker["parent_session_id"] = parent_session_id
+                if meta:
+                    # Parser-reported evidence provenance/completeness,
+                    # e.g. a partial Codex rollout parse. Metadata only:
+                    # the digest above covers messages, so identical
+                    # retries stay idempotent even when meta differs; a
+                    # later status change appends an evidence_status
+                    # record instead of rewriting this marker.
+                    marker["evidence"] = meta
+                out.append(marker)
+            payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in out) + "\n"
+                       ).encode("utf-8")
+            total = 0
+            for n in os.listdir(dfd):
                 try:
-                    pos = 0
-                    while pos < len(payload):
-                        pos += os.write(fd, payload[pos:])
-                    os.fsync(fd)
-                    os.fsync(dfd)
-                    # Acknowledge only a state that parses completely and
-                    # contains the checkpoint marker.
-                    vdata = os.pread(fd, os.fstat(fd).st_size, 0)
-                    if not vdata.endswith(b"\n"):
-                        raise CheckpointError("checkpoint verification failed: torn state")
-                    vmarkers, _, vstatus = _parse_checkpoint_bytes(vdata, strict=True)
-                    if digest not in vmarkers:
-                        raise CheckpointError("checkpoint verification failed: marker missing")
-                    if new_status is not None and vstatus.get(digest) != new_status:
-                        raise CheckpointError("checkpoint verification failed: status missing")
-                except CheckpointError:
-                    raise
-                except (OSError, ValueError) as exc:
-                    raise CheckpointError(
-                        f"checkpoint write/verify failed: {type(exc).__name__}")
-            finally:
-                os.close(fd)
+                    nst = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(nst.st_mode):
+                    total += nst.st_size
+            if (len(data) + len(payload) > cfg["max_checkpoint_session_bytes"]
+                    or total + len(payload) > cfg["max_checkpoints_total_bytes"]):
+                raise CheckpointError(
+                    "checkpoint size cap reached; prune with `sb checkpoints prune`")
+            try:
+                pos = 0
+                while pos < len(payload):
+                    pos += os.write(fd, payload[pos:])
+                os.fsync(fd)
+                os.fsync(dfd)
+                # Acknowledge only a state that parses completely and
+                # contains the checkpoint marker.
+                vdata = os.pread(fd, os.fstat(fd).st_size, 0)
+                if not vdata.endswith(b"\n"):
+                    raise CheckpointError("checkpoint verification failed: torn state")
+                vmarkers, _, vstatus = _parse_checkpoint_bytes(vdata, strict=True)
+                if digest not in vmarkers:
+                    raise CheckpointError("checkpoint verification failed: marker missing")
+                if new_status is not None and vstatus.get(digest) != new_status:
+                    raise CheckpointError("checkpoint verification failed: status missing")
+            except CheckpointError:
+                raise
+            except (OSError, ValueError) as exc:
+                raise CheckpointError(
+                    f"checkpoint write/verify failed: {type(exc).__name__}")
         finally:
-            os.close(dfd)
+            os.close(fd)
     return digest
 
 
