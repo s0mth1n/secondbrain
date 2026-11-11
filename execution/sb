@@ -57,6 +57,10 @@ case "${1:-help}" in
         shift
         exec "$PYTHON_BIN" "${EXEC_DIR}/harness.py" captures "$@"
         ;;
+    capture-review)
+        shift
+        exec "$PYTHON_BIN" "${EXEC_DIR}/capture_review.py" "$@"
+        ;;
     assertions)
         shift
         exec "$PYTHON_BIN" "${EXEC_DIR}/assertions.py" "$@"

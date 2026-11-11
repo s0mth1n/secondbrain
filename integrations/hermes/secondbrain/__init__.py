@@ -76,6 +76,7 @@ class SecondBrainProvider(MemoryProvider):
         self._core = None
         self._store = None
         self._assertion_tools = None
+        self._capture_review = None
         self._session = ""
         self._project = "secondbrain"
         self._primary = True
@@ -109,6 +110,10 @@ class SecondBrainProvider(MemoryProvider):
             spec = importlib.util.spec_from_file_location("secondbrain_assertion_tools", path)
             self._assertion_tools = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self._assertion_tools)
+            path = Path(self._vault) / "execution" / "capture_review.py"
+            spec = importlib.util.spec_from_file_location("secondbrain_capture_review", path)
+            self._capture_review = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self._capture_review)
             self._project = self._core.project_name(cwd) if cwd else "secondbrain"
 
     def _hooks_enabled(self) -> bool:
@@ -128,7 +133,7 @@ class SecondBrainProvider(MemoryProvider):
                 self._start_ctx = ""
         skill = Path(__file__).resolve().parent / "skills" / "secondbrain-memory" / "SKILL.md"
         return self._start_ctx + (
-            "\nFor an explicit user request to propose memories from a selected curated note, "
+            "\nFor an explicit user request to propose memories from a selected curated note or review one selected raw capture ID, "
             "read the bundled reviewed-proposal workflow at " + str(skill) +
             ". Propose and evidence-check only; ask for separate exact user approval before any assertion put. "
             "This is a conversational requirement, not a server-enforced approval token.\n")
@@ -271,6 +276,11 @@ class SecondBrainProvider(MemoryProvider):
                 continue
             schemas.append({"name": tool["name"], "description": tool["description"],
                             "parameters": tool["inputSchema"]})
+        for tool in self._capture_review.tool_schemas(prefix="secondbrain_"):
+            if not self._primary and tool['name']=='secondbrain_capture_review_promote':
+                continue
+            schemas.append({'name':tool['name'],'description':tool['description'],
+                            'parameters':tool['inputSchema']})
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -279,6 +289,13 @@ class SecondBrainProvider(MemoryProvider):
         if not self._hooks_enabled():
             return json.dumps({"error": "secondbrain hooks disabled"})
         try:
+            if tool_name in {'secondbrain_capture_review_read','secondbrain_capture_review_promote'}:
+                if tool_name.endswith('_promote') and not self._primary:
+                    return json.dumps({'error':'capture promotion requires primary agent_context'})
+                try:
+                    return json.dumps(self._capture_review.call(self._vault,tool_name[len('secondbrain_'):],args,'hermes'))
+                except self._assertion_tools.DOMAIN_ERRORS as exc:
+                    return json.dumps({'error':str(exc)})
             if tool_name.startswith("secondbrain_assertion_"):
                 name = tool_name[len("secondbrain_"):]
                 if name not in self._assertion_tools.ASSERTION_OPS:

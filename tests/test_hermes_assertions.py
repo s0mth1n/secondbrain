@@ -37,7 +37,7 @@ class HermesAssertionTests(fixture.VaultCase):
         self.assertIn('source_path', next(s for s in self.provider.get_tool_schemas() if s['name']=='secondbrain_assertion_evidence')['parameters']['properties'])
         bundle = Path(self.tmp.name) / 'hermes_plugin'
         self.assertEqual((bundle/'skills/secondbrain-memory/SKILL.md').read_bytes(), (fixture.REPO_ROOT/'integrations/skills/secondbrain-memory/SKILL.md').read_bytes())
-        self.assertIn('version: 0.2.1', (bundle/'plugin.yaml').read_text())
+        self.assertIn('version: 0.2.2', (bundle/'plugin.yaml').read_text())
         with patch.object(self.provider._core, 'build_start_context', return_value='context'):
             start = self.provider.system_prompt_block()
         self.assertIn(str(bundle/'skills/secondbrain-memory/SKILL.md'),start)

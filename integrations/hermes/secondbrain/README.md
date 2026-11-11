@@ -24,3 +24,14 @@ Capture is best-effort and single-flight: if a previous write is still running, 
 Status: contract-tested against the published MemoryProvider ABC. Not verified in an installed Hermes.
 
 Checkpoint file handling is POSIX-only: it uses `fcntl` locks, `O_NOFOLLOW` and directory file descriptors. Windows support and behavior inside an installed Hermes have not been verified. No host checkpoint gate or vault opt-in is enabled by installing this code.
+
+Plugin v0.2.2 adds explicit selected-capture review tools, not automatic raw
+promotion. `secondbrain_capture_review_read` returns only one selected retained
+turn and digest, with role/trust/completeness/redaction/decision caveats.
+`secondbrain_capture_review_promote` requires exact approved body/title/type/slug
+and digest, primary context, pending lifecycle state; it reuses canonical note
+creation and one-use failure-recovery claims. It does not certify conversational
+approval, perform extraction or call a provider. Re-render deliberately; old
+copied plugins do not update themselves. See docs/integrations.md and packaged
+skill for boundaries. Earlier no-raw-promotion statements describe the assertion
+workflow, which still cannot use raw capture sources.

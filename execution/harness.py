@@ -958,7 +958,8 @@ def _check_promotion_unused(vault, cid):
         raise ValueError(f"capture {cid} has a promotion claim; review the claim and notes before retrying")
 
 
-def promote(vault, cid, note_type, slug, body=None, title="", actor="human-reviewed"):
+def promote(vault, cid, note_type, slug, body=None, title="", actor="human-reviewed",
+            expected_capture_digest=None):
     """Explicit, reviewed, single-use promotion on one machine.
 
     Lock order: capture-lifecycle -> store write -> captures append (the store
@@ -969,7 +970,16 @@ def promote(vault, cid, note_type, slug, body=None, title="", actor="human-revie
     """
     import store
     with _lock(vault, "capture-lifecycle.lock"):
-        rec = find_capture(vault, cid)
+        if expected_capture_digest is not None:
+            import capture_review
+            reviewed = capture_review.read(vault, cid)
+            if reviewed['capture_digest'] != expected_capture_digest:
+                raise ValueError('selected capture changed; reread and review exact body again')
+            if not reviewed['eligible_for_reviewed_promotion']:
+                raise ValueError('selected capture is decided or has an ambiguous claim; inspect locally')
+            rec = reviewed['record']
+        else:
+            rec = find_capture(vault, cid)
         if not rec:
             raise ValueError(f"no capture with id {cid}")
         _check_promotion_unused(vault, cid)

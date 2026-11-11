@@ -150,6 +150,12 @@ TOOLS = [
 # Shared assertion schemas/dispatch have no host-global vault binding.
 import assertion_tools
 TOOLS.extend(assertion_tools.tool_schemas())
+import capture_review
+# MCP has no native agent_context callback. The operator binds server context
+# at process launch; caller-controlled JSON cannot upgrade it.
+CAPTURE_PRIMARY = os.environ.get("SB_AGENT_CONTEXT") == "primary"
+TOOLS.extend(t for t in capture_review.tool_schemas()
+             if CAPTURE_PRIMARY or t['name'] != 'capture_review_promote')
 
 _TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -180,6 +186,16 @@ def _run(args, timeout=90):
 def call_tool(name, arguments):
     args = arguments or {}
     actor = args.get("actor") or DEFAULT_ACTOR
+
+    if name in {'capture_review_read', 'capture_review_promote'}:
+        try:
+            if not __import__('harness').load_config(VAULT)['hooks']:
+                raise ValueError('secondbrain hooks disabled')
+            if name == 'capture_review_promote' and not CAPTURE_PRIMARY:
+                raise ValueError('capture promotion requires primary SB_AGENT_CONTEXT')
+            return _tool_text(capture_review.call(VAULT, name, args, DEFAULT_ACTOR))
+        except assertion_tools.DOMAIN_ERRORS as exc:
+            return _tool_text({'error': str(exc)}, True)
 
     if name in assertion_tools.ASSERTION_OPS:
         try:

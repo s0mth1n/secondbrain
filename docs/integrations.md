@@ -219,3 +219,59 @@ prove that Hermes loaded the skill. No installation/config change is performed
 by this source update. See [assertions.md](assertions.md) and the provider README
 for error/gate/actor and review limits. Synthetic adapter tests exercise the
 route, not installed-host E2E or automatic extraction quality.
+
+
+### Explicit selected capture review (synthetic contract tested)
+
+`capture_review_read` / `capture_review_promote` in MCP and native Hermes
+`secondbrain_capture_review_read` / `secondbrain_capture_review_promote` share
+`execution/capture_review.py`. CLI is `sb capture-review --vault VAULT
+read|promote --json-input -`. The packaged memory skill explains exact separate
+conversation approval; the server does not authenticate that approval.
+
+Read returns one selected retained turn, canonical-JSON SHA256 digest and
+pending/discarded/promoted/ambiguous-claim state. It creates no file/lock/index.
+Lookup must scan local daily JSONL files because the existing format has no ID
+index; bounded at 50MB total/64KiB per record, no raw enumeration API, only the
+selected content returned. Malformed/duplicate/unsafe/oversize state fails
+closed. Raw bytes/transcript completeness/authorship/secret freedom are NOT
+certified. Only pending turns qualify for the new promotion route.
+
+Reviewed promotion requires full nonempty body/title/type/slug/digest. Digest
+and decision recheck are serialized by the existing capture-lifecycle lock;
+canonical store dedup/write lock/provenance, one-use receipt and ambiguous
+failure behavior are reused. Metadata title is constrained because legacy
+scaffold does not escape quoted YAML. No Git commit or automatic assertion is
+created. Existing manual capture promotion compatibility is unchanged: only
+calls supplying the new optional expected_capture_digest use stricter reads
+and pending-only decision validation. Discarded raw records are still
+reconsiderable through the old manual route, not through this bridge. There
+is no new request-ID retry protocol: receipt/claim inspection is required after
+lost replies and unexpected failures. Local malicious filesystem races are not
+an authentication/tamperproof boundary.
+
+New native tools obey hooks disable on discovery/every call; mutation is hidden
+and refused outside primary agent_context. MCP has no host-context callback.
+New MCP promotion requires explicit SB_AGENT_CONTEXT=primary at process launch.
+Missing/empty/unknown/subagent/cron/flush values hide and refuse promotion; read
+remains available. This is a new-route-only opt-in; legacy writes are unchanged.
+Native optional agent_context still follows the separate owning Hermes API.
+Only explicit primary enables this MCP mutation; JSON arguments cannot upgrade
+context. MCP new calls obey hooks disable at dispatch (tools remain catalogued).
+These context controls are not proof that a host labeled itself honestly and
+do not redesign existing MCP/legacy write tools. No live install or real
+capture access is included. Re-render native plugin to load the new tools.
+
+
+MCP launch migration (no live configuration is changed by this source):
+
+```sh
+# Opt in only when this server is exclusively a primary host context.
+SB_AGENT_CONTEXT=primary /path/to/secondbrain/execution/sb mcp
+```
+
+For JSON MCP configuration, add `"env": {"SB_AGENT_CONTEXT": "primary"}` to that
+specific primary server's existing command entry. Do not add it to a common
+server inherited by subagents. Without the explicit env, selected capture read
+still works and new capture promotion is unavailable. Operator declaration is
+not authenticated user approval. Native Hermes context defaults are separate.

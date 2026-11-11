@@ -27,12 +27,12 @@ class McpServerMixin:
         self.execution = self.vault / "execution"
         self.execution.mkdir()
         for name in ("indexer.py", "search-fts.sh", "dedup.py", "store.py",
-                     "mcp_server.py", "context.py", "assertion_tools.py", "assertions.py"):
+                     "mcp_server.py", "context.py", "assertion_tools.py", "assertions.py", "capture_review.py", "harness.py"):
             shutil.copy2(EXECUTION_DIR / name, self.execution / name)
         (self.vault / "brain" / "lessons").mkdir(parents=True)
         (self.vault / "INDEX.md").write_text("# Index\n")
         env = {**os.environ, "SECOND_BRAIN_DIR": str(self.vault),
-               "SB_ACTOR": "test-harness"}
+               "SB_ACTOR": "test-harness", "SB_AGENT_CONTEXT": "primary"}
         self.proc = subprocess.Popen(
             [sys.executable, str(self.execution / "mcp_server.py")],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -132,7 +132,7 @@ class ProtocolTests(McpServerMixin, unittest.TestCase):
         self.assertEqual(names, {"memory_search", "memory_read",
                                  "memory_capture", "memory_update",
                                  "memory_context", "assertion_subject", "assertion_put",
-                                 "assertion_get", "assertion_retract", "assertion_validate", "assertion_evidence", "assertion_search"})
+                                 "assertion_get", "assertion_retract", "assertion_validate", "assertion_evidence", "assertion_search", "capture_review_read", "capture_review_promote"})
         for tool in response["result"]["tools"]:
             self.assertIn("inputSchema", tool)
 
