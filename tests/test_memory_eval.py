@@ -47,6 +47,111 @@ class MemoryEvaluationTests(unittest.TestCase):
     def test_raw_query_does_not_return_generic_preference_note(self):
         self.assertTrue(self.results['exclude-raw-intake']['empty_ok'])
 
+    def test_relevance_metrics_expose_extras_without_changing_legacy_pass(self):
+        # Unknown-entity behavior remains a visible failure, not reclassified.
+        rows = self.report['results']
+        self.assertEqual(self.report['no_evidence_false_return_cases'], sum(
+            row['expects_empty'] and row['returned_path_count'] > 0 for row in rows))
+        self.assertEqual(self.report['positive_unlabeled_extra_paths'], sum(
+            len(row['unlabeled_extra_paths']) for row in rows))
+        positives = [row for row in rows if row['expected_path_count']]
+        self.assertAlmostEqual(self.report['positive_mean_labeled_precision_at_3'],
+                               sum(row['labeled_precision_at_3'] for row in positives) / len(positives))
+        self.assertEqual(self.report['positive_cases'], sum(
+            row['expected_path_count'] > 0 for row in self.report['results']))
+        for row in self.report['results']:
+            with self.subTest(case=row['id']):
+                self.assertEqual(row['returned_path_count'], len(set(row['returned_paths'])))
+                if row['expected_path_count']:
+                    self.assertLessEqual(row['labeled_precision_at_3'], 1.0)
+                else:
+                    self.assertIsNone(row['labeled_precision_at_3'])
+
+    def test_metric_denominators_and_empty_positive_retrieval(self):
+        metric = self.eval.summarize_relevance
+        rows = [
+            {'expected_path_count': 1, 'returned_path_count': 2, 'expects_empty': False,
+             'labeled_precision_at_3': .5, 'unlabeled_extra_paths': ['extra.md']},
+            {'expected_path_count': 1, 'returned_path_count': 0, 'expects_empty': False,
+             'labeled_precision_at_3': 0.0, 'unlabeled_extra_paths': []},
+            {'expected_path_count': 0, 'returned_path_count': 2, 'expects_empty': True,
+             'labeled_precision_at_3': None, 'unlabeled_extra_paths': []},
+            {'expected_path_count': 0, 'returned_path_count': 0, 'expects_empty': True,
+             'labeled_precision_at_3': None, 'unlabeled_extra_paths': []},
+            # A policy-only case is neither positive nor no-evidence.
+            {'expected_path_count': 0, 'returned_path_count': 1, 'expects_empty': False,
+             'labeled_precision_at_3': None, 'unlabeled_extra_paths': []},
+        ]
+        result = metric(rows)
+        self.assertEqual(result, {
+            'positive_cases': 2, 'positive_mean_labeled_precision_at_3': .25,
+            'positive_unlabeled_extra_paths': 1, 'no_evidence_cases': 2,
+            'no_evidence_false_return_cases': 1, 'no_evidence_false_return_rate': .5,
+            'excerpt_labeled_cases': 0, 'excerpt_label_count': 0, 'missing_excerpt_labels': 0})
+        for empty in ([], rows[-1:]):
+            result = metric(empty)
+            self.assertIsNone(result['positive_mean_labeled_precision_at_3'])
+            self.assertIsNone(result['no_evidence_false_return_rate'])
+            self.assertEqual(result['positive_unlabeled_extra_paths'], 0)
+
+    def test_negative_only_fixture_reports_na_in_text_and_json(self):
+        fixture = {'version': 1, 'purpose': 'metric boundary test', 'notes': [],
+                   'cases': [{'id': 'absent', 'surface': 'recall', 'query': 'Absent quartz owner',
+                              'expected_paths': [], 'forbidden_paths': [], 'required_text': [],
+                              'expect_empty': True, 'status': None}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'negative.json'
+            path.write_text(json.dumps(fixture))
+            result = self.eval.evaluate(path)
+            self.assertIsNone(result['evidence_recall_at_3'])
+            self.assertIsNone(result['positive_mean_labeled_precision_at_3'])
+            self.assertEqual(result['no_evidence_false_return_rate'], 0.0)
+            proc = subprocess.run([sys.executable, str(EXEC / 'evaluate-memory.py'),
+                                   '--fixture', str(path)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('evidence recall@3=n/a', proc.stdout)
+            self.assertIn('precision@3=n/a', proc.stdout)
+            self.assertIn('no-evidence false returns=0/1', proc.stdout)
+
+    def test_excerpt_labels_are_path_bound_and_optional(self):
+        check = self.eval.excerpt_evidence
+        labels = {'storage.md': ['SQLite', 'offline queue']}
+        result = check(labels, {'storage.md': 'Current storage decision is...',
+                                'other.md': 'SQLite offline queue'})
+        self.assertEqual(result['excerpt_evidence_recall'], 0.0)
+        self.assertEqual(len(result['missing_excerpt_evidence']), 2)
+        result = check(labels, {'storage.md': 'SQLite offline queue'})
+        self.assertEqual(result['excerpt_evidence_recall'], 1.0)
+        self.assertEqual(result['missing_excerpt_evidence'], [])
+        self.assertIsNone(check({}, {})['excerpt_evidence_recall'])
+        self.assertEqual(check(labels, {})['excerpt_evidence_recall'], 0.0)
+        with self.assertRaises(ValueError):
+            check({'storage.md': 'SQLite'}, {})
+
+    def test_excerpt_label_integration_does_not_substitute_title_for_excerpt(self):
+        fixture = {'version': 1, 'purpose': 'synthetic excerpt test', 'notes': [
+            {'path': 'brain/notes/storage.md', 'id': 'storage', 'title': 'SQLite storage',
+             'truth_state': 'active', 'stale_after': '2099-01-01',
+             'body': 'Quasar storage selected SQLite offline queue.'}], 'cases': []}
+        for surface in ('recall', 'search'):
+            fixture['cases'].append({
+                'id': surface, 'surface': surface, 'query': 'Quasar storage', 'status': 'active',
+                'expected_paths': ['brain/notes/storage.md'], 'forbidden_paths': [],
+                'required_text': [], 'expect_empty': False,
+                'expected_excerpts': {'brain/notes/storage.md': ['SQLite', 'ABSENT_MARKER']}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'excerpt.json'; path.write_text(json.dumps(fixture))
+            result = self.eval.evaluate(path)
+            self.assertEqual(result['excerpt_labeled_cases'], 2)
+            self.assertEqual(result['excerpt_label_count'], 4)
+            self.assertEqual(result['missing_excerpt_labels'], 2)
+            for row in result['results']:
+                self.assertEqual(row['evidence_recall_at_3'], 1.0)
+                self.assertEqual(row['excerpt_evidence_recall'], .5)
+                self.assertEqual(row['missing_excerpt_evidence'], [
+                    {'path': 'brain/notes/storage.md', 'text': 'ABSENT_MARKER'}])
+                self.assertFalse(row['passed'])
+
     def test_query_keeps_unicode_late_terms_and_short_technical_words(self):
         h = load('sb_query_eval', 'harness.py')
         q = h.recall_query('Please remind me about नील की पसंदीदा भाषा and Go Go C R')
