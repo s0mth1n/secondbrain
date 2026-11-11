@@ -1415,6 +1415,49 @@ def status(vault=None):
             "transcript_checkpoints": _checkpoint_stats(vault)}
 
 
+def _install_adapter_tree(name, dest, vault):
+    """Stage a complete plugin before replacing it; roll back publish errors.
+
+    The sibling lock serializes cooperating local installers for this target.
+    Two directory renames are not a crash-atomic exchange; the retained backup
+    is still needed for process death or a failed rollback.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    lock = dest.parent / ("." + dest.name + "-install.lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    staging = None
+    backup = None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("adapter install lock is not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.path.lexists(dest) and (dest.is_symlink() or not dest.is_dir()):
+            raise ValueError("existing adapter is not a regular directory; refusing replacement")
+        staging = Path(tempfile.mkdtemp(prefix="." + dest.name + "-stage-", dir=dest.parent))
+        render_adapter(name, staging, vault)
+        if dest.exists():
+            backup = Path(tempfile.mkdtemp(prefix=dest.name + ".bak-", dir=dest.parent))
+            backup.rmdir()
+            os.replace(dest, backup)
+        try:
+            os.replace(staging, dest)
+            staging = None
+        except OSError as publish_error:
+            if backup is not None:
+                try:
+                    os.replace(backup, dest)
+                except OSError as rollback_error:
+                    raise RuntimeError(
+                        f"adapter publication and rollback failed; previous adapter remains at {backup}"
+                    ) from rollback_error
+            raise publish_error
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
 def install(name, vault=None, apply=False, target=None, experimental=False):
     """Plan or apply a local install of one adapter. Dry-run unless apply=True."""
     vault = vault_root(vault)
@@ -1448,12 +1491,10 @@ def install(name, vault=None, apply=False, target=None, experimental=False):
             home = os.environ.get("HERMES_HOME", "~/.hermes")
             dest = Path(target or os.path.join(os.path.expanduser(home), "plugins")) / "secondbrain"
         if dest.exists():
-            plan.append(f"{dest} exists: it will be replaced (previous copy moved to {dest}.bak-<ts>)")
+            plan.append(f"{dest} exists: it will be replaced (previous copy moved to {dest}.bak-<unique>)")
         plan.append(f"render {name} adapter into {dest}")
         if apply:
-            if dest.exists():
-                shutil.move(str(dest), f"{dest}.bak-{int(time.time())}")
-            render_adapter(name, dest, vault)
+            _install_adapter_tree(name, dest, vault)
         if name == "hermes":
             plan.append("then: set memory.provider: secondbrain in Hermes config (hermes memory setup)")
         else:

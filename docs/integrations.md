@@ -143,6 +143,21 @@ trusted them (Codex needs a `/hooks` trust review, Antigravity may need the plug
 needs `memory.provider` set), so `loaded_in_client` is always `unknown` and
 `verified_in_installed_client` is always `false`.
 
+Hermes/Antigravity `install --apply` renders a complete private sibling staging
+folder before replacing the active plugin. A target-local lock serializes
+cooperating installers, and each replacement retains a distinct
+`secondbrain.bak-<unique>` copy. Rendering failure leaves the old plugin active;
+a publication rename failure attempts to restore it. If rollback also fails,
+the error names the retained recovery copy instead of claiming success. First
+install failure leaves no partial active plugin. A symlink/non-directory active
+plugin or symlinked lock is refused. Target ancestor symlinks retain normal
+filesystem meaning; this is not a sandbox against hostile concurrent ancestor
+replacement. The publication uses two renames, not an atomic exchange: process
+death between them can leave only the retained backup, requiring manual
+recovery. No power-loss/fsync guarantee or installed-client activation follows.
+Codex's separate JSON merge installer is unchanged. Dry runs create nothing.
+
+
 A harness with command hooks but no adapter: map its payload fields with
 `sb hook --harness generic --event prompt --format text` (stdin JSON; keys
 `session_id|sessionId|conversationId`, `cwd|workspacePaths[0]`,
