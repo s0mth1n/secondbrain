@@ -205,3 +205,19 @@ Title and wiki-key lookup uses only a complete opening frontmatter block within
 its existing 2,048-character lookup window. Body examples and incomplete headers
 are not note identities. For longer headers, use the exact path (or unique slug).
 This remains the existing simple scalar lookup, not a complete YAML parser.
+
+### Raw capture filesystem boundary
+
+Raw `capture()` append, capture iteration, retry dedup and byte-size scans open
+state/capture directories relative to the selected vault and refuse symlinked
+state, capture directories, locks or files. Capture files and locks must be
+regular files with one hard link. FIFO/device paths are refused without waiting.
+Direct calls raise on unsafe paths; the existing harness/provider error handling
+remains fail-open. Missing capture directories still read as empty without writes.
+A capture directory containing nonregular entries must be repaired locally before
+new captures are accepted. Never automatically delete or follow the refused path.
+
+This is a raw-capture boundary, not a claim that every hook or vault operation is
+symlink-safe. Other hook-state, log, checkpoint and maintenance paths are separate;
+in particular a symlinked `.secondbrain` can still affect generic hook state or
+logging before/after a refused capture. No whole-hook no-outside-write claim is made.

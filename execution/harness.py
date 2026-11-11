@@ -511,6 +511,58 @@ def captures_dir(vault):
     return os.path.join(state_dir(vault), "captures")
 
 
+@contextlib.contextmanager
+def _capture_fds(vault, create=False, locked=False):
+    """Anchor raw capture operations below the chosen vault, never state links.
+
+    This does not harden unrelated hook-state, logging or checkpoint writers.
+    """
+    with contextlib.ExitStack() as stack:
+        def directory(name, parent=None):
+            if create and parent is not None:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                         dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+        # A user-selected vault may itself be reached through a symlink. Resolve
+        # that root once; every state component thereafter is descriptor-relative.
+        vfd = directory(os.path.realpath(vault))
+        sfd = directory(".secondbrain", vfd)
+        if locked:
+            lfd = _capture_regular(sfd, "captures.lock", os.O_RDWR | os.O_CREAT)
+            stack.callback(os.close, lfd)
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+        dfd = directory("captures", sfd)
+        yield dfd
+
+
+def _capture_regular(dfd, name, flags=os.O_RDONLY):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=dfd)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise OSError("raw capture path must be a regular unlinked-alias file")
+    return fd
+
+
+def _capture_records(dfd, days=None):
+    names = sorted(n for n in os.listdir(dfd) if n.endswith(".jsonl"))
+    if days:
+        names = names[-days:]
+    for name in names:
+        fd = _capture_regular(dfd, name)
+        with os.fdopen(fd, "r", encoding="utf-8") as stream:
+            for line in stream:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+
+
 def _capture_field(text, limit):
     """Keep only existing retained text plus loss counts, never discarded bytes.
 
@@ -552,49 +604,42 @@ def capture(vault, harness, session_id, project, prompt="", assistant="", kind="
     rec = {"id": cid, "ts": now.isoformat(), "harness": harness, "session_id": session_id,
            "project": project, "kind": kind, "prompt": prompt, "assistant": assistant,
            "trust": "raw-unreviewed", "capture_limits": limits}
-    d = captures_dir(vault)
-    os.makedirs(d, exist_ok=True)
-    with _lock(vault, "captures.lock"):
-        if cid in _existing_ids(vault, days=2):
+    with _capture_fds(vault, create=True, locked=True) as dfd:
+        if cid in {r.get("id") for r in _capture_records(dfd, days=2)}:
             return cid
-        path = os.path.join(d, now.strftime("%Y-%m-%d") + ".jsonl")
-        line_len = len(json.dumps(rec, ensure_ascii=False).encode("utf-8")) + 1
-        total = sum(os.path.getsize(os.path.join(d, n)) for n in os.listdir(d)
-                    if os.path.isfile(os.path.join(d, n)))
-        try:
-            today = os.path.getsize(path)
-        except OSError:
-            today = 0
-        if (today + line_len > cfg["max_capture_file_bytes"]
-                or total + line_len > cfg["max_captures_total_bytes"]):
+        name = now.strftime("%Y-%m-%d") + ".jsonl"
+        payload = (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8")
+        total = today = 0
+        for entry in os.listdir(dfd):
+            # Refuse aliases/nonregular paths even if not one of the two files
+            # consulted for retry dedup. Sizes never follow links.
+            fd = _capture_regular(dfd, entry)
+            try:
+                size = os.fstat(fd).st_size
+                total += size
+                if entry == name:
+                    today = size
+            finally:
+                os.close(fd)
+        if (today + len(payload) > cfg["max_capture_file_bytes"]
+                or total + len(payload) > cfg["max_captures_total_bytes"]):
             _log(vault, "capture skipped: size cap reached (sb captures prune)")
             return None
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        fd = _capture_regular(dfd, name, os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+        try:
+            with os.fdopen(fd, "ab", closefd=False) as stream:
+                stream.write(payload)
+        finally:
+            os.close(fd)
     return cid
 
 
 def _iter_captures(vault, days=None):
-    d = captures_dir(vault)
     try:
-        files = sorted(os.listdir(d))
-    except OSError:
+        with _capture_fds(vault) as dfd:
+            yield from _capture_records(dfd, days)
+    except FileNotFoundError:
         return
-    if days:
-        files = files[-days:]
-    for name in files:
-        if not name.endswith(".jsonl"):
-            continue
-        try:
-            with open(os.path.join(d, name), encoding="utf-8") as f:
-                for line in f:
-                    try:
-                        yield json.loads(line)
-                    except ValueError:
-                        continue
-        except OSError:
-            continue
 
 
 def _existing_ids(vault, days=2):
