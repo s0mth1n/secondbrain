@@ -57,6 +57,7 @@ import contextlib
 import datetime
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
@@ -447,9 +448,14 @@ def read_note(vault: str, path_or_key: str) -> dict:
     if candidate is None:
         raise FileNotFoundError(f"no note found for: {path_or_key!r}")
     abs_path = _resolve_inside(vault, candidate)
+    # Hash and decode the same byte snapshot. Reopening the path for content
+    # after hashing could pair a prior revision with a concurrent writer's text.
+    data = Path(abs_path).read_bytes()
+    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as text:
+        content = text.read()  # Preserve read_text's universal-newline behavior.
     return {"path": candidate,
-            "revision": note_revision(abs_path),
-            "content": Path(abs_path).read_text(encoding="utf-8")}
+            "revision": hashlib.sha256(data).hexdigest()[:16],
+            "content": content}
 
 
 def main():

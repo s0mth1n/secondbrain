@@ -6,6 +6,7 @@ with force override, advisory similar-content candidates, and the provenance
 revision log.
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXECUTION_DIR = REPO_ROOT / "execution"
@@ -87,6 +89,38 @@ class RevisionTests(TempVaultMixin, unittest.TestCase):
         self.assertEqual(note["path"], "brain/lessons/a.md")
         self.assertIn("WAL mode", note["content"])
         self.assertTrue(note["revision"])
+
+    def test_read_revision_matches_snapshot_during_atomic_replace(self):
+        rel = "brain/lessons/a.md"
+        self.write_note(rel, LESSON_A)
+        target = self.vault / rel
+        replacement = target.with_suffix(".replacement")
+        replacement.write_text(LESSON_A + "New decision after read.\n")
+        original_read = Path.read_bytes
+        snapshots = []
+
+        def read_then_replace(path):
+            data = original_read(path)
+            if path == target and not snapshots:
+                snapshots.append(data)
+                os.replace(replacement, target)
+            return data
+
+        # No timing sleeps: replace the note immediately after the byte read.
+        with mock.patch.object(Path, "read_bytes", read_then_replace):
+            note = self.store.read_note(str(self.vault), rel)
+        self.assertEqual(note["content"], LESSON_A)
+        self.assertEqual(note["revision"],
+                         hashlib.sha256(snapshots[0]).hexdigest()[:16])
+        self.assertNotEqual(note["content"], target.read_text())
+
+    def test_read_preserves_universal_newlines_and_raw_byte_revision(self):
+        rel = "brain/lessons/a.md"
+        raw = "# café\r\nA\rB\n".encode("utf-8")
+        (self.vault / rel).write_bytes(raw)
+        note = self.store.read_note(str(self.vault), rel)
+        self.assertEqual(note["content"], "# café\nA\nB\n")
+        self.assertEqual(note["revision"], hashlib.sha256(raw).hexdigest()[:16])
 
 
 class UpdateCastTests(TempVaultMixin, unittest.TestCase):
