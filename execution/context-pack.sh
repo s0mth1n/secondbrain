@@ -5,6 +5,10 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VAULT_DIR="${SECOND_BRAIN_DIR:-${REPO_ROOT}}"
+
 START_NODE="${1:-}"
 HOPS=2
 MAX_NODES=20
@@ -24,7 +28,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ "$START_NODE" != /* ]]; then
-    START_NODE="${HOME}/secondbrain/${START_NODE}"
+    START_NODE="${VAULT_DIR}/${START_NODE}"
 fi
 
 if [[ ! -f "$START_NODE" ]]; then
@@ -32,7 +36,7 @@ if [[ ! -f "$START_NODE" ]]; then
     exit 1
 fi
 
-python3 - "$START_NODE" "$HOPS" "$MAX_NODES" "${HOME}/secondbrain" <<'PYEOF'
+python3 - "$START_NODE" "$HOPS" "$MAX_NODES" "${VAULT_DIR}" <<'PYEOF'
 import sys, os, re, glob
 from collections import deque
 
