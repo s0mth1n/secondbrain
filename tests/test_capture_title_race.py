@@ -92,6 +92,32 @@ class CaptureTitleRaceTests(unittest.TestCase):
         out = self.store.create_note(str(self.vault), 'note', 'new', title='Shared title')
         self.assertTrue((self.vault/out['path']).is_file())
 
+    def test_canonical_effective_titles_match_indexer_contract(self):
+        # Table covers every title assignment branch in parse_note_metadata.
+        cases = [
+            ('plain.md', '# Legacy body', 'plain'),
+            ('untitled.md', '---\ntype: Concept\n---\nBody', 'untitled'),
+            ('invalid.md', '---\ntitle: Hidden\nBody', 'invalid'),
+            ('quoted.md', "---\ntitle: 'O\'Brien notes'\n---\nBody", "O'Brien notes"),
+            ('last.md', '---\ntitle: Earlier\ntitle: Final title\n---\nBody', 'Final title'),
+            ('empty.md', '---\ntitle:\n---\nBody', ''),
+        ]
+        spec = importlib.util.spec_from_file_location('race_indexer', EXEC/'indexer.py')
+        indexer = importlib.util.module_from_spec(spec);spec.loader.exec_module(indexer)
+        for filename, raw, expected in cases:
+            with self.subTest(filename=filename):
+                path = self.vault/'brain/notes'/filename;path.write_text(raw)
+                actual = indexer.parse_note_metadata(raw, 'brain/notes/'+filename)[0]
+                self.assertEqual(actual, expected)
+                matches = self.store.dedup._fs_title_scan(str(self.vault),
+                            self.store.dedup.normalize_title(expected))
+                self.assertIn('brain/notes/'+filename, [m['path'] for m in matches])
+                if expected:
+                    with self.assertRaises(self.store.DuplicateError):
+                        self.store.create_note(str(self.vault), 'note', 'new-'+filename[:-3],
+                                               title=expected)
+                path.unlink()
+
     def test_deleted_index_row_does_not_create_false_title_conflict(self):
         with mock.patch.object(self.store, '_fts_upsert', lambda *a: None):
             p = self.store.create_note(str(self.vault), 'note', 'old', title='Old title')['path']
