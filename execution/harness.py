@@ -41,7 +41,8 @@ TRUST MODEL
 
 TRANSCRIPT CHECKPOINTS (opt-in, default off)
   With "checkpoint": true in .secondbrain/harness.json, a harness with a
-  pre-compaction boundary (Hermes checkpoint API v2) archives the normalized
+  pre-compaction boundary (Hermes checkpoint API v2, Codex PreCompact hooks)
+  archives the normalized
   pre-compression transcript evidence through checkpoint_transcript() before
   the lossy rewrite. Checkpoints are raw evidence too:
   .secondbrain/transcript-checkpoints/ (mode 0700, gitignored, never indexed,
@@ -270,6 +271,8 @@ def normalize(raw, harness="generic", event=None):
         "assistant": str(pick("last_assistant_message", "assistant_message", "assistant")),
         "source": str(pick("source", "start_source")),
         "transcript_path": str(pick("transcript_path", "transcriptPath")),
+        "agent_id": str(pick("agent_id", "agentId", default="")),
+        "trigger": str(pick("trigger", default="")),
         "invocation": raw.get("invocationNum"),
     }
 
@@ -634,7 +637,7 @@ def _scan_checkpoint_file(path):
 
 
 def checkpoint_transcript(vault, harness, session_id, project, messages, *,
-                          require_checkpoint=False, parent_session_id="", cfg=None):
+                          require_checkpoint=False, parent_session_id="", meta=None, cfg=None):
     """Archive pre-compression transcript evidence; return the checkpoint id.
 
     Position-keyed per (harness, session): an exact retry writes nothing and
@@ -719,6 +722,12 @@ def checkpoint_transcript(vault, harness, session_id, project, messages, *,
                           "trust": "raw-unreviewed"}
                 if parent_session_id:
                     marker["parent_session_id"] = parent_session_id
+                if meta:
+                    # Parser-reported evidence provenance/completeness, e.g. a
+                    # partial Codex rollout parse. Metadata only: the digest
+                    # above covers messages, so identical retries stay
+                    # idempotent even when meta differs.
+                    marker["evidence"] = meta
                 out.append(marker)
                 payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in out) + "\n"
                            ).encode("utf-8")
@@ -1047,7 +1056,58 @@ def handle(env, vault=None):
     elif ev == "session_end":
         result["captured"] = capture(vault, env["harness"], sid, project, kind="session_end",
                                      cfg=cfg)
+    elif ev == "pre_compress":
+        result["checkpoint"] = _pre_compress_checkpoint(env, vault, cfg, project)
     return result
+
+
+def _pre_compress_checkpoint(env, vault, cfg, project):
+    """Codex PreCompact: archive pre-compaction transcript evidence (opt-in).
+
+    Fail-open by contract: every refusal and failure is logged and returns
+    None, so the hook exits 0 with an empty result and never blocks the
+    compaction. Returns the checkpoint id on success."""
+    if not cfg["checkpoint"] or env["harness"] != "codex":
+        # Checkpoints are opt-in ("checkpoint": true); Hermes archives
+        # in-process through its provider instead of this hook path.
+        return None
+    sid = env["session_id"]
+    if not sid:
+        _log(vault, "pre_compress: missing session id; nothing archived")
+        return None
+    agent = env.get("agent_id", "")
+    try:
+        import codex_transcript
+    except ImportError as exc:
+        _log(vault, f"pre_compress: codex transcript parser unavailable: {exc}")
+        return None
+    try:
+        messages, meta = codex_transcript.parse_rollout(
+            env.get("transcript_path", ""), session_id=sid, agent_id=agent,
+            trigger=env.get("trigger", ""))
+    except codex_transcript.RefusedTranscript as exc:
+        _log(vault, f"pre_compress: transcript refused: {exc}")
+        return None
+    except Exception as exc:  # noqa: BLE001 - hooks must fail open
+        _log(vault, f"pre_compress: transcript parser error: {type(exc).__name__}")
+        return None
+    if not messages:
+        _log(vault, "pre_compress: no direct user/assistant evidence; nothing archived")
+        return None
+    # Subagent compactions carry the parent session id plus their own
+    # agent_id; key them separately so they never coalesce into the parent's
+    # archive (mirrors the Hermes delegate-path guard).
+    key = f"{sid}:{agent}" if agent else sid
+    try:
+        cid = checkpoint_transcript(vault, "codex", key, project, messages,
+                                    meta=meta, cfg=cfg)
+    except CheckpointError as exc:
+        _log(vault, f"pre_compress: checkpoint failed: {exc}")
+        return None
+    if not meta.get("complete", True):
+        _log(vault, "pre_compress: archived a partial-evidence checkpoint; "
+                    "see the marker's 'evidence' field for what was skipped")
+    return cid
 
 
 # ---------------------------------------------------------------- formats --
@@ -1127,7 +1187,8 @@ HARNESSES = {
         "maturity": "contract-tested: output keys match Codex's published output schemas",
         "binary": "codex",
         "config_dir": "~/.codex",
-        "events": {"SessionStart": "session_start", "UserPromptSubmit": "prompt", "Stop": "turn_end"},
+        "events": {"SessionStart": "session_start", "UserPromptSubmit": "prompt", "Stop": "turn_end",
+                   "PreCompact": "pre_compress"},
         "mechanism": "hooks.json command hooks (+ MCP + AGENTS.md)",
         "docs": ["https://developers.openai.com/codex/hooks",
                  "https://github.com/openai/codex/blob/main/docs/config.md"],
@@ -1204,6 +1265,11 @@ def codex_hook_entries(vault):
                           "hooks": [dict(secondbrain, additionalContextLimit=3000)]}],
         "UserPromptSubmit": [{"hooks": [dict(secondbrain, additionalContextLimit=1500)]}],
         "Stop": [{"hooks": [dict(secondbrain, timeout=10)]}],
+        # Opt-in pre-compaction transcript checkpoint: the hook is a quiet
+        # no-op until "checkpoint": true in .secondbrain/harness.json, so the
+        # entry is safe to register ahead of the opt-in. Fail-open: it emits
+        # no output and never blocks the compaction.
+        "PreCompact": [{"matcher": "manual|auto", "hooks": [dict(secondbrain, timeout=60)]}],
     }
 
 
