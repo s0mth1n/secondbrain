@@ -1165,18 +1165,36 @@ def discard(vault, cid):
 
 
 def prune_captures(vault, days=None, cfg=None):
+    """Manual retention under the same lock/root boundary as raw append."""
     cfg = cfg or load_config(vault)
     days = cfg["retention_days"] if days is None else days
     cutoff = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
-    removed = []
-    d = captures_dir(vault)
+    # A missing capture directory is an effect-free empty retention result.
     try:
-        for name in sorted(os.listdir(d)):
-            if name.endswith(".jsonl") and name[:-6] < cutoff:
-                os.unlink(os.path.join(d, name))
-                removed.append(name)
-    except OSError:
-        pass
+        with _capture_fds(vault):
+            pass
+    except FileNotFoundError:
+        return []
+    removed = []
+    with _lock(vault, "captures.lock"):
+        with _capture_fds(vault) as dfd:
+            selected = [name for name in sorted(os.listdir(dfd))
+                        if name.endswith(".jsonl") and name[:-6] < cutoff]
+            # Validate the complete selection before deleting any file. Keep
+            # descriptors open for identity checks immediately before unlink.
+            with contextlib.ExitStack() as stack:
+                files = []
+                for name in selected:
+                    fd = _capture_regular(dfd, name)
+                    stack.callback(os.close, fd)
+                    files.append((name, os.fstat(fd)))
+                for name, original in files:
+                    current = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                    if ((current.st_dev, current.st_ino) != (original.st_dev, original.st_ino)
+                            or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1):
+                        raise OSError("capture prune target changed; inspect locally")
+                    os.unlink(name, dir_fd=dfd)
+                    removed.append(name)
     return removed
 
 
@@ -1776,7 +1794,12 @@ def captures_main(argv=None):
     if cmd == "prune":
         ap.add_argument("--days", type=int, default=None)
         a = ap.parse_args(argv)
-        print("removed:", ", ".join(prune_captures(vault, a.days)) or "nothing")
+        try:
+            removed = prune_captures(vault, a.days)
+        except OSError as exc:
+            print(f"capture prune refused: {type(exc).__name__}; inspect local state", file=sys.stderr)
+            return 1
+        print("removed:", ", ".join(removed) or "nothing")
         return 0
     print("usage: sb captures list|show <id>|promote <id> <type> <slug>|discard <id>|prune", file=sys.stderr)
     return 2

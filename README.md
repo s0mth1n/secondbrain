@@ -243,3 +243,12 @@ state-root hook effects, not every possible vault escape. Configuration is still
 read before this preflight; direct context/index/checkpoint/maintenance paths and
 concurrent hostile directory replacement outside these anchored operations are
 separate. No all-hook/all-operation filesystem safety guarantee is made.
+
+Manual `sb captures prune` uses the capture root boundary and the append lock.
+It validates every selected old file as a regular single-link file before any
+deletions and unlinks relative to the opened directory. Unsafe roots or selected
+aliases are refused with a nonzero CLI result; outside targets are never followed.
+A missing capture directory stays an effect-free empty result. Retention remains
+explicit and uses the existing filename/date cutoff; no automatic deletion is
+added. This does not change checkpoint retention or promotion/decision writers,
+and is not transactional deletion against arbitrary concurrent hostile writers.
