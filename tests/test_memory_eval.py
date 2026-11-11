@@ -152,6 +152,40 @@ class MemoryEvaluationTests(unittest.TestCase):
                     {'path': 'brain/notes/storage.md', 'text': 'ABSENT_MARKER'}])
                 self.assertFalse(row['passed'])
 
+    def test_prose_excerpts_skip_yaml_but_preserve_metadata_search_and_fact_headings(self):
+        h = load('sb_prose_excerpt_eval', 'harness.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            v = Path(tmp); p = v / 'brain/notes/orion.md'; p.parent.mkdir(parents=True)
+            p.write_text('---\ntitle: Orion storage decision\nwiki_key: UniqueMetadataBeacon\n'
+                         'truth_state: active\n' + 'description: Orion storage ' * 30 +
+                         '\n---\n# Orion storage decision\n\n'
+                         'Current Orion storage decision is SQLite, superseding Redis.\n'
+                         '\n## Offline queue uses WAL\n')
+            env = {**os.environ, 'SECOND_BRAIN_DIR': tmp}
+            subprocess.run([sys.executable, str(EXEC / 'indexer.py'), '--rebuild', tmp],
+                           env=env, check=True, capture_output=True)
+            def search(query):
+                proc = subprocess.run(['bash', str(EXEC / 'search-fts.sh'), query,
+                                       '--format', 'json', '--status', 'active'],
+                                      env=env, check=True, capture_output=True, text=True)
+                return json.loads(proc.stdout)
+            rows = search('Orion storage')
+            self.assertEqual([r['path'] for r in rows], ['brain/notes/orion.md'])
+            self.assertIn('SQLite', rows[0]['excerpt'])
+            self.assertNotIn('wiki_key:', rows[0]['excerpt'])
+            self.assertNotIn('description:', rows[0]['excerpt'])
+            self.assertIn('SQLite', h.recall(tmp, 'What storage backend does Orion use?'))
+            rows = search('UniqueMetadataBeacon')
+            self.assertEqual(len(rows), 1)  # Metadata remains searchable without rebuild.
+            self.assertIn('SQLite', rows[0]['excerpt'])
+            self.assertIn('WAL', search('WAL')[0]['excerpt'])
+            # Temp excerpt table must not become persistent user data/schema.
+            import sqlite3
+            conn = sqlite3.connect(v / '.secondbrain/vault.fts5.db')
+            self.assertEqual(conn.execute("SELECT name FROM sqlite_master WHERE name LIKE 'prose_excerpt%'"
+                                          ).fetchall(), [])
+            conn.close()
+
     def test_query_keeps_unicode_late_terms_and_short_technical_words(self):
         h = load('sb_query_eval', 'harness.py')
         q = h.recall_query('Please remind me about नील की पसंदीदा भाषा and Go Go C R')

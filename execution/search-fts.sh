@@ -70,7 +70,7 @@ esac
 }
 
 python3 - "$FTS_DB" "$QUERY" "$LIMIT" "$FORMAT" "$TYPE_FILTER" "$TAG_FILTER" "$STATUS_FILTER" "$PLANE_FILTER" "$HOPS" "$INCLUDE_GENERATED" "$INCLUDE_READMES" "$INCLUDE_RAW" "$INCLUDE_DOCS" "$INCLUDE_RELAY" "$NO_TEMPORAL" "$NO_LOG" <<'PYEOF'
-import sys, sqlite3, json, datetime, time
+import sys, sqlite3, json, datetime, time, re
 from pathlib import Path
 
 db_path, query, limit, fmt, type_filter, tag_filter, status_filter, plane_filter, hops_str, include_generated, include_readmes, include_raw, include_docs, include_relay, no_temporal, no_log = sys.argv[1:17]
@@ -185,7 +185,7 @@ sql = f"""
         stale_after,
         plane,
         bm25(vault, 0.0, 10.0, 5.0, 0.0, 0.0, 0.0, 1.0) AS score,
-        snippet(vault, 6, '>>>', '<<<', '...', 25) AS excerpt
+        '' AS excerpt
     FROM vault
     WHERE {' AND '.join(where_clauses)}
     ORDER BY
@@ -231,7 +231,7 @@ if len(rows) < limit and len(clean_terms) > 1:
             stale_after,
             plane,
             bm25(vault, 0.0, 10.0, 5.0, 0.0, 0.0, 0.0, 1.0) AS score,
-            snippet(vault, 6, '>>>', '<<<', '...', 25) AS excerpt
+            '' AS excerpt
         FROM vault
         WHERE {' AND '.join(where_clauses_or)}
         ORDER BY score ASC
@@ -375,7 +375,7 @@ if hops > 0 and result_rows:
 
             node_rows = conn.execute(f"""
                 SELECT path, title, tags, truth_state, stale_after, plane,
-                       substr(content, 1, 150) AS excerpt
+                       '' AS excerpt
                 FROM vault
                 WHERE {' AND '.join(graph_where)}
             """, graph_params).fetchall()
@@ -397,6 +397,38 @@ if hops > 0 and result_rows:
             graph_hits.sort(key=lambda x: x["score"], reverse=True)
             max_hops_to_add = max(3, limit // 2)
             result_rows.extend(graph_hits[:max_hops_to_add])
+
+# Build delivered excerpts from prose, not the YAML header. Keep the persisted
+# FTS index and candidate ranking unchanged so identifier/tag search still works.
+# A temporary FTS table reuses SQLite's query-aware windows/highlights only for
+# already-selected hits. It never persists notes, queries or a second index.
+if result_rows:
+    conn.execute("PRAGMA temp_store = MEMORY")
+    conn.execute("CREATE VIRTUAL TABLE temp.prose_excerpt USING fts5(content)")
+    paths = [r['path'] for r in result_rows]
+    placeholders = ','.join('?' for _ in paths)
+    content_by_path = dict(conn.execute(
+        f"SELECT path, content FROM vault WHERE path IN ({placeholders})", paths))
+    prose_query = ' OR '.join(clean_terms)
+    for i, row in enumerate(result_rows, 1):
+        raw = content_by_path.get(row['path']) or ''
+        body = re.sub(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)',
+                      '', raw, count=1, flags=re.DOTALL)
+        # Only omit a leading heading that exactly repeats the returned title.
+        # Other headings can themselves contain facts and must remain evidence.
+        body = re.sub(r'\A\s*#{1,6}[ \t]+' + re.escape(row.get('title') or '')
+                      + r'[ \t]*(?:\r?\n|$)', '', body, count=1).strip()
+        conn.execute('INSERT INTO temp.prose_excerpt(rowid, content) VALUES (?, ?)', (i, body))
+        try:
+            snippet_row = conn.execute(
+                "SELECT snippet(prose_excerpt, 0, '>>>', '<<<', '...', 25) "
+                "FROM temp.prose_excerpt WHERE rowid=? AND prose_excerpt MATCH ?",
+                (i, prose_query)).fetchone()
+        except sqlite3.OperationalError:
+            snippet_row = None
+        row['excerpt'] = snippet_row[0] if snippet_row else ' '.join(body.split())[:240]
+        conn.execute('DELETE FROM temp.prose_excerpt WHERE rowid=?', (i,))
+    conn.execute('DROP TABLE temp.prose_excerpt')
 
 # Explicit opt-in returned-hit telemetry; not evidence of actual use.
 # Query text is deliberately NOT retained (query column is legacy-compatible).
