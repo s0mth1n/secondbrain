@@ -307,34 +307,36 @@ def create_note(vault: str, note_type: str, slug: str, title: str = "",
     if key not in [t.lower() for t in tags]:
         tags.insert(0, key)
 
-    # The hard duplicate check must never be skipped: build the index if
-    # missing; dedup falls back to a filesystem title scan without it.
+    # Index-backed similarity is advisory. Canonical hard checks below run
+    # under the write lock even if this derived index is stale or missing.
     _ensure_index(vault)
     duplicates = dedup.find_duplicates(
         title, body, db_path=db_path(vault), vault=vault)
-    # Same wiki_key/stem anywhere in the vault collides on wikilinks even
-    # when dated filenames differ; treat it as a hard duplicate. Plain
-    # filesystem scan: no dependency on the index or indexer module.
-    stems = {slug.lower(), filename[:-3].lower()}
-    hard_paths = {c["path"] for c in duplicates["hard"]}
-    for root, dirs, files in os.walk(vault):
-        dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.venv']
-        for existing in files:
-            if not existing.endswith('.md'):
-                continue
-            existing_stem = existing[:-3].lower()
-            if existing_stem in stems or re.sub(
-                    r"^\d{4}-\d{2}-\d{2}-", "", existing_stem) in stems:
-                rel = os.path.relpath(os.path.join(root, existing), vault)
-                if rel != rel_path and rel not in hard_paths:
-                    duplicates["hard"].append(
-                        {"path": rel, "title": title, "reason": "same-slug"})
-                    hard_paths.add(rel)
-    if duplicates["hard"] and not force:
-        raise DuplicateError(duplicates["hard"])
-
     dest = _resolve_inside(vault, rel_path)
     with write_lock(vault):
+        # The index is derived and may lag another writer's completed file
+        # write (upserts run after this lock). Recheck hard identity against
+        # canonical files while serialized, never against stale FTS rows.
+        duplicates["hard"] = dedup._fs_title_scan(
+            vault, dedup.normalize_title(title))
+        # Same stems collide on wikilinks even across dated filenames.
+        stems = {slug.lower(), filename[:-3].lower()}
+        hard_paths = {c["path"] for c in duplicates["hard"]}
+        for root, dirs, files in os.walk(vault):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.venv']
+            for existing in files:
+                if not existing.endswith('.md'):
+                    continue
+                existing_stem = existing[:-3].lower()
+                if existing_stem in stems or re.sub(
+                        r"^\d{4}-\d{2}-\d{2}-", "", existing_stem) in stems:
+                    rel = os.path.relpath(os.path.join(root, existing), vault)
+                    if rel != rel_path and rel not in hard_paths:
+                        duplicates["hard"].append(
+                            {"path": rel, "title": title, "reason": "same-slug"})
+                        hard_paths.add(rel)
+        if duplicates["hard"] and not force:
+            raise DuplicateError(duplicates["hard"])
         if os.path.exists(dest):
             raise DuplicateError(
                 [{"path": rel_path, "title": title, "reason": "same-slug"}])
