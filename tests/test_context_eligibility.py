@@ -64,6 +64,57 @@ class StartupEligibilityTests(unittest.TestCase):
             self.assertNotIn('EvidenceMarkerquoted-retired', context)
             self.assertIn('[SUPERSEDED]', context)
 
+    def test_startup_preserves_stale_after_without_treating_it_as_validity(self):
+        for path in (self.vault / 'brain/decisions').glob('*.md'):
+            path.unlink()
+        for name, metadata in (('old', '2000-01-01'), ('future', '2999-01-01'),
+                               ('invalid-date', 'not-a-date')):
+            self.write(name, 'active')
+            path = self.vault / ('brain/decisions/' + name + '.md')
+            path.write_text(path.read_text().replace('truth_state: active\n',
+                            'truth_state: active\nstale_after: ' + metadata + '\n'))
+        for indexed in (False, True):
+            with self.subTest(indexed=indexed):
+                if indexed: self.build()
+                with self.scoped():
+                    active, _ = self.ctx.get_scoped_knowledge('aster', max_items=100)
+                    by_name = {Path(n['file']).stem:n for n in active}
+                    for name, value in (('old','2000-01-01'), ('future','2999-01-01'),
+                                        ('invalid-date','not-a-date')):
+                        self.assertEqual(by_name[name]['stale_after'], value)
+                        self.assertEqual(by_name[name]['truth_state'], 'active')
+                    context = self.ctx.assemble_context('aster', 'generic', max_tokens=5000)
+                    self.assertIn('stale_after: \"2000-01-01\"', context)
+                    self.assertIn('freshness metadata, not fact validity', context)
+                    self.assertNotIn('[EXPIRED]', context)
+
+    def test_old_index_without_stale_column_uses_usable_fallback(self):
+        db = self.vault / '.secondbrain/vault.fts5.db'
+        db.parent.mkdir()
+        with sqlite3.connect(db) as conn:
+            conn.execute('CREATE TABLE vault(path, title, truth_state, content, plane, tags)')
+        self.assert_eligibility()
+
+    def test_literal_display_does_not_classify_dates_or_create_markup(self):
+        self.build()
+        values = ('', '   ', 'not-a-date', '2026-11-12', '2999-01-01',
+                  '2026-11-12T00:00:00Z', '2026-11-12T05:30:00+05:30',
+                  '<b>[x]*_`</b>\n# fake heading')
+        for value in values:
+            with self.subTest(value=value):
+                with sqlite3.connect(self.vault / '.secondbrain/vault.fts5.db') as conn:
+                    conn.execute('UPDATE vault SET stale_after=?', (value,))
+                with self.scoped():
+                    active, _ = self.ctx.get_scoped_knowledge('aster')
+                    self.assertEqual(active[0]['stale_after'], value)
+                    text = self.ctx.assemble_context('aster', 'generic', max_tokens=5000)
+                    self.assertNotIn('\n# fake heading', text)
+                    self.assertNotIn('<b>', text)
+                    self.assertNotIn('[EXPIRED]', text)
+                    self.assertEqual('stale_after:' in text, bool(value.strip()))
+                    if value.strip() and '<' not in value:
+                        self.assertIn(value, text)
+
     def test_without_index(self):
         self.assert_eligibility()
 

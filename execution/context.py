@@ -12,6 +12,7 @@ Enforces strict token limits to prevent LLM context-window bloat and hallucinati
 
 import os
 import glob
+import json
 import re
 import sqlite3
 import argparse
@@ -122,7 +123,7 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
             q1 = f"%{proj_lower}%"
             q2 = f"%{base_proj}%"
             rows = conn.execute("""
-                SELECT path, title, truth_state, content
+                SELECT path, title, truth_state, stale_after, content
                 FROM vault
                 WHERE plane = 'institutional'
                   AND LOWER(TRIM(COALESCE(truth_state, '')))
@@ -153,6 +154,7 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
                     "file": r["path"],
                     "title": r["title"],
                     "truth_state": truth_state,
+                    "stale_after": r["stale_after"] or "",
                     "excerpt": excerpt
                 }
 
@@ -202,6 +204,9 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
             truth_m = re.search(r"^truth_state:[ \t]*(.*)$", fm, re.MULTILINE)
             truth_state = truth_m.group(1).strip().strip("\"'").lower() if truth_m else "active"
 
+            stale_m = re.search(r"^stale_after:[ \t]*(.*)$", fm, re.MULTILINE)
+            stale_after = stale_m.group(1).strip().strip("\"'") if stale_m else ""
+
             body = content[fm_match.end():].strip()
             summary_lines = []
             for line in body.splitlines():
@@ -217,6 +222,7 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
                 "file": os.path.relpath(f, VAULT_DIR),
                 "title": title,
                 "truth_state": truth_state,
+                "stale_after": stale_after,
                 "excerpt": excerpt
             }
 
@@ -278,6 +284,14 @@ def assemble_context(project: str, agent: str, max_tokens: int = 2500) -> str:
         sections.append("### Active Architectural Decisions & Lessons")
         for ak in active_k:
             sections.append(f"- **`[[{ak['file']}]]`**: **{ak['title']}**")
+            if str(ak.get("stale_after") or "").strip():
+                # Preserve the source field without guessing expiry, truth or
+                # temporal validity from it (including unparsed custom values).
+                value = json.dumps(ak['stale_after'], ensure_ascii=False)
+                value = value.replace("<", "&lt;").replace(">", "&gt;")
+                value = re.sub(r"([`*_[\]])", r"\\\1", value)
+                sections.append(f"  stale_after: {value} "
+                                "(freshness metadata, not fact validity)")
             sections.append(f"  {ak['excerpt']}")
         sections.append("\n---\n")
 

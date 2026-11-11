@@ -258,3 +258,10 @@ creating or opening the checkpoint directory descriptor-relative. A linked state
 parent raises `CheckpointError` without first creating an outside directory.
 Existing checkpoint append/repair/fsync/verification behavior and opt-in gates
 are unchanged; this is not a new durability or all-operation safety guarantee.
+
+Startup active-note context preserves a source's explicit `stale_after` value
+in both indexed and filesystem fallback paths. It labels this as freshness
+metadata, not fact validity. The field does not change truth state, rank, or
+eligibility and is not parsed into an expiry decision; past, future and custom
+values are displayed as recorded. Missing values add no warning. Existing
+context limits still apply, so a bounded pack is not an inventory of all notes.
