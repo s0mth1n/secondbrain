@@ -9,7 +9,7 @@ import copy
 ASSERTION_OPS = {
     "assertion_subject": "subject", "assertion_put": "assert",
     "assertion_retract": "retract", "assertion_get": "get", "assertion_validate": "validate",
-    "assertion_evidence": "evidence",
+    "assertion_evidence": "evidence", "assertion_search": "search",
 }
 ASSERTION_TOOLS = []
 for _name, _op in ASSERTION_OPS.items():
@@ -20,6 +20,17 @@ for _name, _op in ASSERTION_OPS.items():
                   "valid_at": {"type": "string"}, "limit": {"type": "integer"},
                   "max_bytes": {"type": "integer"}, "offset": {"type": "integer"}}
         _required = []
+    elif _op == "search":
+        _props = {"query": {"type": "string", "minLength": 1, "maxLength": 512},
+                  "subject_id": {"type": "string"}, "predicate": {"type": "string"},
+                  "valid_at": {"type": "string"},
+                  "retraction": {"type": "string", "enum": ["all", "unretracted", "retracted"], "default": "all"},
+                  "integrity": {"type": "string", "enum": ["all", "match", "needs_review"], "default": "all"},
+                  "validity_filter": {"type": "string", "enum": ["all", "known_inside", "known_outside", "unknown"], "default": "all"},
+                  "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                  "max_bytes": {"type": "integer", "minimum": 1, "maximum": 64000},
+                  "offset": {"type": "integer", "minimum": 0}}
+        _required = ["query"]
     elif _op == "evidence":
         _props = {"source_path": {"type": "string", "description": "Exact curated brain Markdown path"},
                   "quote": {"type": "string", "minLength": 1, "maxLength": 8000},
@@ -50,7 +61,7 @@ for _name, _op in ASSERTION_OPS.items():
             "oneOf": [{"required": ["value"], "not": {"required": ["object_id"]}},
                       {"required": ["object_id"], "not": {"required": ["value"]}}], "additionalProperties": False}
     ASSERTION_TOOLS.append({"name": _name,
-        "description": "Explicit reviewed assertion " + _op + ". Evidence operation is read-only: selects caller quote, returns exact hash/offset object, never saves or infers claim; ambiguous quotes require offset. Use evidence before a separate reviewed put. Supply expected_revision from memory_read to refuse changed context even when quote still matches. Source quote matching is not truth, identity or entailment. No automatic recall. Put payload requires exact subject_id, predicate, value XOR object_id, source_path, source_sha256, quote/start_char/end_char and claim_kind; optional scope/observed_at/valid_from/valid_to/revalidates. Subject payload: label. Retract: assertion_id/reason. Use exact IDs returned by subject registration. Quotes become canonical private backup/Git content.",
+        "description": ("Explicit lexical assertion discovery, not semantic search or automatic recall. Query all exact NFKC/casefold word tokens across subject label/predicate/value/object label/scope/quote. Ranks by matching field count then opaque ID; not confidence. Defaults include retracted/changed/unknown/historical claims with flags. Inspect source_integrity/retracted/validity. All filters explicit, validity_filter requires valid_at. Whole records paged, no clipping; may create store lock but no canonical write. " if _op == "search" else "") + "Explicit reviewed assertion " + _op + ". Evidence operation is read-only: selects caller quote, returns exact hash/offset object, never saves or infers claim; ambiguous quotes require offset. Use evidence before a separate reviewed put. Supply expected_revision from memory_read to refuse changed context even when quote still matches. Source quote matching is not truth, identity or entailment. No automatic recall. Put payload requires exact subject_id, predicate, value XOR object_id, source_path, source_sha256, quote/start_char/end_char and claim_kind; optional scope/observed_at/valid_from/valid_to/revalidates. Subject payload: label. Retract: assertion_id/reason. Use exact IDs returned by subject registration. Quotes become canonical private backup/Git content.",
         "inputSchema": {"type": "object", "properties": _props, "required": _required, "additionalProperties": False}})
 
 
@@ -72,6 +83,8 @@ def call(vault, name, arguments, default_actor):
         return assertions.evidence(vault, **args)
     if operation == "get":
         return assertions.query(vault, **args)
+    if operation == "search":
+        return assertions.search(vault, **args)
     if operation == "validate":
         with store.write_lock(vault):
             return {"valid": True, "events": len(assertions.load(vault)), "authenticity": "not_verified"}

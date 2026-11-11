@@ -14,6 +14,7 @@ import re
 import stat
 import tempfile
 import uuid
+import unicodedata
 import store
 
 MAX_EVENTS = 10000
@@ -306,9 +307,108 @@ def validity(p, at):
     return 'known_inside' if low and high else 'unknown'
 
 
-def query(vault, subject_id=None, predicate=None, valid_at=None, limit=50, max_bytes=16000, offset=0):
+def checked_row(vault, event, retracted, at):
+    """Shared current source/retirement/time view; matching source is not truth."""
+    row = dict(event)
+    if event['op'] == 'assert':
+        p = event['payload']; state = 'match'
+        try:
+            current = source_bytes(vault, p['source_path'])
+            if hashlib.sha256(current).hexdigest() != p['source_sha256']:
+                state = 'changed'
+        except FileNotFoundError: state = 'missing'
+        except ValueError: state = 'unsafe'
+        except OSError: state = 'unreadable'
+        row.update(source_integrity=state, retracted=event['id'] in retracted,
+                   validity=validity(p, at),
+                   support_status='needs_review' if state != 'match' else 'source_match_not_truth')
+    row['quote_truncated'] = False
+    return row
+
+
+def output_limits(limit, max_bytes, offset):
     if type(limit) is not int or not 1 <= limit <= 200 or type(max_bytes) is not int or not 1 <= max_bytes <= 64000 or type(offset) is not int or offset < 0:
         raise ValueError('invalid output limits')
+
+
+def page_rows(rows, limit, max_bytes, offset):
+    page = []; used = 0
+    for row in rows[offset:]:
+        size = len(canonical(row).encode('utf-8'))
+        if len(page) >= limit or used + size > max_bytes:
+            break
+        page.append(row); used += size
+    truncated = offset + len(page) < len(rows)
+    return {'records': page, 'total_matching': len(rows), 'truncated': truncated,
+            'complete': not truncated, 'next_offset': offset + len(page) if truncated else None,
+            'record_byte_budget': max_bytes, 'offset': offset,
+            'page_blocked_by_record_bytes': truncated and not page,
+            'source_integrity_checked_at': dt.datetime.now(dt.timezone.utc).isoformat(),
+            'semantic_conflict': 'not_assessed',
+            'warning': 'Lexical discovery of reviewed claims and copied source text, not verified identity, entailment or world truth. Inspect every status. All statuses included by default.'}
+
+
+def lexical_tokens(value):
+    # Unicode word sequences, excluding underscore; no stemming/semantic expansion.
+    return re.findall(r'[^\W_]+', unicodedata.normalize('NFKC', value).casefold())
+
+
+def search(vault, query, subject_id=None, predicate=None, valid_at=None,
+           retraction='all', integrity='all', validity_filter='all',
+           limit=50, max_bytes=16000, offset=0):
+    """Explicit all-token lexical discovery; never automatic recall or inference."""
+    text(query, 'query', 512)
+    terms = sorted(set(lexical_tokens(query)))
+    if not terms or len(terms) > 32:
+        raise ValueError('query requires 1..32 distinct Unicode word tokens')
+    output_limits(limit, max_bytes, offset)
+    if retraction not in ('all', 'unretracted', 'retracted') or integrity not in ('all', 'match', 'needs_review') or validity_filter not in ('all', 'known_inside', 'known_outside', 'unknown'):
+        raise ValueError('invalid search status filter')
+    at = instant(valid_at)
+    if validity_filter != 'all' and at is None:
+        raise ValueError('validity_filter requires explicit valid_at')
+    if predicate is not None and (not isinstance(predicate, str) or not re.fullmatch(r'[a-z][a-z0-9_.-]{0,79}', predicate)):
+        raise ValueError('predicate must be an exact safe lowercase identifier')
+    vault = store.vault_root(vault)
+    with store.write_lock(vault):
+        events = load(vault)  # validate whole set before filtering or paging
+        subjects = {e['id']: e['payload']['label'] for e in events if e['op'] == 'subject'}
+        if subject_id is not None and subject_id not in subjects:
+            raise ValueError('exact registered subject ID required')
+        retracted = {e['payload']['assertion_id'] for e in events if e['op'] == 'retract'}
+        rows = []
+        for event in events:
+            if event['op'] != 'assert': continue
+            p = event['payload']
+            if subject_id is not None and p['subject_id'] != subject_id: continue
+            if predicate is not None and p['predicate'] != predicate: continue
+            fields = {'subject_label': subjects[p['subject_id']], 'predicate': p['predicate'],
+                      'value': canonical(p['value']) if 'value' in p else '',
+                      'object_label': subjects.get(p.get('object_id'), ''),
+                      'scope': p['scope'], 'quote': p['quote']}
+            tokens = {name: set(lexical_tokens(value)) for name, value in fields.items()}
+            if not set(terms) <= set().union(*tokens.values()): continue
+            row = checked_row(vault, event, retracted, at)
+            if retraction != 'all' and row['retracted'] != (retraction == 'retracted'): continue
+            if integrity != 'all' and (row['source_integrity'] == 'match') != (integrity == 'match'): continue
+            if validity_filter != 'all' and row['validity'] != validity_filter: continue
+            matched = sorted(name for name, words in tokens.items() if words.intersection(terms))
+            row.update(subject_label=subjects[p['subject_id']],
+                       matched_fields=matched, lexical_field_score=len(matched))
+            if 'object_id' in p: row['object_label'] = subjects[p['object_id']]
+            rows.append(row)
+        rows.sort(key=lambda row: (-row['lexical_field_score'], row['id']))
+        result = page_rows(rows, limit, max_bytes, offset)
+        result.update(query_terms=terms, matching='all distinct exact tokens across the six documented fields; NFKC+casefold; no substring, stemming or semantic inference',
+                      ordering='number of fields containing any query token descending, then opaque event ID ascending; not confidence or chronology',
+                      filters={'retraction': retraction, 'integrity': integrity, 'validity': validity_filter, 'valid_at': at},
+                      pagination='not a concurrent snapshot; zero-progress byte-blocked page requires larger max_bytes',
+                      side_effects='may create .secondbrain/write.lock; no canonical events/index/Git/access log')
+        return result
+
+
+def query(vault, subject_id=None, predicate=None, valid_at=None, limit=50, max_bytes=16000, offset=0):
+    output_limits(limit, max_bytes, offset)
     at = instant(valid_at)
     vault = store.vault_root(vault)
     with store.write_lock(vault):
@@ -329,19 +429,8 @@ def query(vault, subject_id=None, predicate=None, valid_at=None, limit=50, max_b
                 value_groups.setdefault(payload['predicate'],set()).add(canonical({'value':payload.get('value'),'object_id':payload.get('object_id')}))
         selected.sort(key=lambda e:e['id'])
         for e in selected:
-            row=dict(e)
-            if e['op']=='assert':
-                p=e['payload'];state='match'
-                try:
-                    current=source_bytes(vault,p['source_path'])
-                    if hashlib.sha256(current).hexdigest()!=p['source_sha256']:state='changed'
-                except FileNotFoundError:state='missing'
-                except ValueError:state='unsafe'
-                except OSError:state='unreadable'
-                row.update(source_integrity=state,retracted=e['id'] in retracted,
-                           validity=validity(p,at),support_status='needs_review' if state!='match' else 'source_match_not_truth')
+            row=checked_row(vault,e,retracted,at)
             if selected.index(e) < offset: continue
-            row['quote_truncated'] = False
             size=len(canonical(row).encode('utf-8'))
             if len(rows)>=limit or used+size>max_bytes:truncated=True;break
             rows.append(row);used+=size
@@ -356,13 +445,14 @@ def query(vault, subject_id=None, predicate=None, valid_at=None, limit=50, max_b
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--vault')
-    parser.add_argument('operation',choices=['subject','assert','retract','get','validate','evidence'])
+    parser.add_argument('operation',choices=['subject','assert','retract','get','validate','evidence','search'])
     parser.add_argument('--json-input',default='{}',help='JSON object; use stdin with -')
     args=parser.parse_args();import sys
     p=json.loads(sys.stdin.read() if args.json_input=='-' else args.json_input)
     vault=store.vault_root(args.vault)
     if args.operation=='evidence':result=evidence(vault,**p)
     elif args.operation=='get':result=query(vault,**p)
+    elif args.operation=='search':result=search(vault,**p)
     elif args.operation=='validate':
         with store.write_lock(vault):result={'valid':True,'events':len(load(vault)),'authenticity':'not_verified'}
     else:result=write(vault,args.operation,p.pop('payload'),p.pop('request_id'),p.pop('actor'))

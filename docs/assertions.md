@@ -28,7 +28,7 @@ extraction or inference fills them.
 ## CLI and MCP
 
 `sb assertions --vault VAULT OP --json-input -` accepts one JSON object on stdin.
-Ops: `subject`, `evidence`, `assert`, `retract`, `get`, `validate`.
+Ops: `subject`, `evidence`, `assert`, `retract`, `get`, `validate`, `search`.
 
 ### Prepare evidence before a reviewed assertion
 
@@ -217,10 +217,11 @@ These precedents do not prove our implementation's quality or unique capability.
 
 ## Native Hermes provider and reviewed proposals
 
-Plugin v0.2.0 exposes all six assertion operations as
+Plugin v0.2.1 exposes seven assertion operations as
 `secondbrain_assertion_subject`, `secondbrain_assertion_put`,
 `secondbrain_assertion_retract`, `secondbrain_assertion_get`,
-`secondbrain_assertion_validate`, `secondbrain_assertion_evidence`. Their
+`secondbrain_assertion_validate`, `secondbrain_assertion_evidence`,
+`secondbrain_assertion_search`. Their
 parameters share the authoritative MCP schema and explicit-vault dispatcher in
 `execution/assertion_tools.py`; no second store or model service is added.
 Native errors follow the provider's JSON `error` contract, while MCP wraps the
@@ -246,3 +247,91 @@ only when enough context survives; otherwise abstain rather than omit needed
 support. No raw-read change is included. The native rendered package contains
 the skill and references it in primary startup context, but actual skill
 loading/model behavior inside an installed Hermes has not been verified.
+
+
+## Explicit stored-claim search
+
+`assertion_search` (MCP), `secondbrain_assertion_search` (native Hermes), or
+`sb assertions --vault VAULT search --json-input -` discovers existing reviewed
+claims by content, without first choosing a subject. Example input:
+
+```json
+{"query":"runtime Rust","limit":10,"max_bytes":16000}
+```
+
+This is explicit lexical discovery, not ordinary note search, semantic search,
+automatic recall/injection or answer generation. It creates no new assertions,
+index, access log or Git changes. Like get, it takes the ordinary per-vault
+store write lock for coherent cooperative reads and may create
+`.secondbrain/write.lock`; it is not filesystem-side-effect-free like evidence.
+Whole canonical event-set validation occurs before search/filter/page selection,
+so a corrupt nonmatching record fails the operation rather than looking like a
+successful zero-hit search. Missing source becomes `missing`, permission/read
+failure `unreadable`, unsafe paths/nonregular files `unsafe`, changed bytes
+`changed`; none silently turns a claim into supported-current truth.
+
+### Frozen lexical rules
+
+- Query is nonblank text, at most 512 characters, with 1..32 distinct tokens.
+  Whitespace/punctuation-only queries refuse. No implicit list-all query.
+- Both query and six fields use Unicode NFKC normalization then casefold.
+  Tokens are maximal Unicode word sequences excluding underscore. Punctuation,
+  hyphens and underscores separate tokens. Digits count as word characters.
+  There is no stemming, accent removal, substring/fuzzy matching, CJK word
+  segmentation or language detection. Thus decomposed/composed accents match,
+  fullwidth letters normalize, `caf` does not match `café`, and a contiguous CJK
+  sequence is one token. This normalization applies to matching only, never to
+  stored quotes, source hashing or identity IDs.
+- All distinct query tokens must occur somewhere across subject display label,
+  predicate, JSON scalar value (canonical JSON text), object display label,
+  scope and historical copied quote. No tokens are taken from a subject's
+  invented biography, source path, actor, timestamp or unrelated assertion.
+  Identity references remain exact IDs. A quote match may be irrelevant to the
+  asserted predicate; inspect `matched_fields` and the full record.
+- Rank is the number of those fields containing ANY query token, descending;
+  ties are opaque event ID ascending. Repeated terms count once. This simple
+  field-count rank is not confidence, semantic support, chronology or BM25.
+  Stable for the same event set, not across concurrent writes/deletions.
+
+Returned whole records preserve the assertion payload/evidence and add display
+labels, `matched_fields`, `lexical_field_score`, current source-integrity,
+retracted, support_status and requested validity flags. Duplicate display
+labels remain separate subject IDs. Labels never resolve identity. Search uses
+existing copied quote text for matching even if source changed or disappeared;
+current source check is visible alongside it. `source_match_not_truth` means
+bytes match only, including for a retracted claim.
+
+### Filters and pages
+
+Defaults include ALL retracted/unretracted, integrity states and temporal
+states with visible flags. No default claim of current/supported facts. Optional
+exact `subject_id` and `predicate` restrict records. Subject must already exist.
+`retraction` is `all|unretracted|retracted`; `integrity` is
+`all|match|needs_review` (all non-match states); `validity_filter` is
+`all|known_inside|known_outside|unknown`. A non-all validity filter requires an
+explicit RFC3339 `valid_at`. Bounds remain unknown when null, not open-ended;
+known_inside requires both bounds. Filters do not assess contradictions or
+truth. `match` plus `unretracted` still is not verified current-world support.
+
+Same limit 1..200, UTF-8 whole-record byte budget 1..64000 and nonnegative offset
+as get. `total_matching` is AFTER explicit filters. `complete`, `truncated` and
+`next_offset` report paging, not exhaustive semantic relevance. If one record
+cannot fit the page budget, no partial record/quote is returned:
+`page_blocked_by_record_bytes:true`, `complete:false`, and same `next_offset`.
+Raise the budget rather than looping blindly. An offset beyond the result set
+returns an empty complete page. Top-level metadata is outside the record byte
+budget. No concurrent immutable snapshot pagination is promised.
+
+The canonical cap remains 10000 events. Search scans validated events and reads
+current bytes for lexical candidate source-integrity checks, even for matches
+beyond the returned page. This is not bounded total I/O or latency, a persistent
+index, or a source-editor transaction. No new corpus/gain claim is made.
+
+Use search to discover candidates, inspect status/quote/scope/time and exact
+subject identity, then read actual relevant sources before relying on claims.
+The selected-note proposal workflow may use this as an additional explicit
+content-discovery route, not proof an incomplete inventory is exhaustive or
+permission to save anything. Native search remains available to non-primary
+contexts under the global hooks gate because it creates no canonical event.
+Old copied plugins need deliberate updating to gain the route; no installation
+or config change is performed by this source.

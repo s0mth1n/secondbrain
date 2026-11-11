@@ -37,7 +37,7 @@ class HermesAssertionTests(fixture.VaultCase):
         self.assertIn('source_path', next(s for s in self.provider.get_tool_schemas() if s['name']=='secondbrain_assertion_evidence')['parameters']['properties'])
         bundle = Path(self.tmp.name) / 'hermes_plugin'
         self.assertEqual((bundle/'skills/secondbrain-memory/SKILL.md').read_bytes(), (fixture.REPO_ROOT/'integrations/skills/secondbrain-memory/SKILL.md').read_bytes())
-        self.assertIn('version: 0.2.0', (bundle/'plugin.yaml').read_text())
+        self.assertIn('version: 0.2.1', (bundle/'plugin.yaml').read_text())
         with patch.object(self.provider._core, 'build_start_context', return_value='context'):
             start = self.provider.system_prompt_block()
         self.assertIn(str(bundle/'skills/secondbrain-memory/SKILL.md'),start)
@@ -70,6 +70,10 @@ class HermesAssertionTests(fixture.VaultCase):
         self.assertTrue(retry['idempotent'])
         claims = self.call('assertion_get', {'subject_id':first['id']})
         self.assertEqual(claims['records'][0]['source_integrity'],'match')
+        found=self.call('assertion_search',{'query':'Rust'})
+        self.assertEqual(found['records'][0]['id'],put['event']['id'])
+        self.assertEqual(found['records'][0]['payload']['subject_id'],first['id'])
+        self.assertIn('error',self.call('assertion_search',{'query':'!!!'}))
         self.assertEqual(self.call('assertion_get', {'subject_id':second['id']})['total_matching'],0)
         self.assertTrue(self.call('assertion_validate')['valid'])
         self.assertIn('event',self.call('assertion_retract',{'payload':{'assertion_id':put['event']['id'],'reason':'synthetic explicit review'},'request_id':'approved-retract'}))
@@ -99,7 +103,7 @@ class HermesAssertionTests(fixture.VaultCase):
                 provider.initialize('context', cwd=str(self.vault), agent_context=context)
                 names={s['name'][len('secondbrain_'):] for s in provider.get_tool_schemas()}
                 self.assertFalse(names & mutation_names)
-                self.assertTrue({'assertion_evidence','assertion_get','assertion_validate'} <= names)
+                self.assertTrue({'assertion_evidence','assertion_get','assertion_validate','assertion_search'} <= names)
                 before={str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
                 for name in mutation_names:
                     result=json.loads(provider.handle_tool_call('secondbrain_'+name,{}))
@@ -110,6 +114,7 @@ class HermesAssertionTests(fixture.VaultCase):
                 self.assertNotIn('error',evidence)
                 self.assertTrue(json.loads(provider.handle_tool_call('secondbrain_assertion_validate',{}))['valid'])
                 self.assertEqual(json.loads(provider.handle_tool_call('secondbrain_assertion_get',{}))['total_matching'],0)
+                self.assertEqual(json.loads(provider.handle_tool_call('secondbrain_assertion_search',{'query':'runtime'}))['total_matching'],0)
         primary = self.plugin.SecondBrainProvider()
         primary.initialize('primary', cwd=str(self.vault), agent_context='primary')
         for provider in (self.provider,primary):
@@ -137,7 +142,7 @@ spec=importlib.util.spec_from_file_location("fresh_assertion_contract",p)
 m=importlib.util.module_from_spec(spec)
 with patch("os.mkdir",side_effect=AssertionError("mkdir")),patch("os.open",side_effect=AssertionError("open")):
  spec.loader.exec_module(m)
- assert len(m.tool_schemas())==6
+ assert len(m.tool_schemas())==7
 assert "mcp_server" not in sys.modules
 assert "assertions" not in sys.modules
 assert "store" not in sys.modules

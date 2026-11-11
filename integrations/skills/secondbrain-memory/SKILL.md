@@ -36,10 +36,11 @@ Tool routes:
 | --- | --- | --- |
 | Read selected note | `memory_read` | `secondbrain_read` |
 | List subjects / claims | `assertion_get` | `secondbrain_assertion_get` |
+| Discover stored claims by content | `assertion_search` | `secondbrain_assertion_search` |
 | Check exact quote | `assertion_evidence` | `secondbrain_assertion_evidence` |
 | Separate approved write | `assertion_put` | `secondbrain_assertion_put` |
 
-CLI fallback: `sb assertions --vault VAULT get|evidence|assert --json-input -`.
+CLI fallback: `sb assertions --vault VAULT get|search|evidence|assert --json-input -`.
 The CLI assert operation takes the same payload/request_id/actor wrapper as put.
 
 1. Resolve the user's selected exact source path, read it and retain the returned
@@ -52,7 +53,11 @@ The CLI assert operation takes the same payload/request_id/actor wrapper as put.
    stored biographies/disambiguating descriptions. Ask the user to resolve an
    ambiguous identity instead of selecting the first same-name ID or creating
    another. Descriptions supplied by a user are grounding, not invented facts.
-3. Get relevant claims for each resolved exact subject ID. These pages are not
+3. Get relevant claims for each resolved exact subject ID. For deliberate
+   content discovery, assertion_search supports all-token lexical matching
+   across labels/predicate/value/object label/scope/quote; inspect matched_fields
+   and whole records. It includes every status by default, not supported-current
+   facts. A zero-hit lexical search is not proof no equivalent memory exists. These pages are not
    an immutable concurrent snapshot or a complete semantic retrieval guarantee.
    Inspect retracted/source_integrity/support_status/validity flags. Changed,
    missing or unsafe source and unknown validity are reasons for review, not
