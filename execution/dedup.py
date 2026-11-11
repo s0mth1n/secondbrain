@@ -65,12 +65,20 @@ def _fs_title_scan(vault: str, norm: str, exclude_path: str = None) -> list:
                 continue
             try:
                 with open(path, 'r', encoding='utf-8', errors='ignore') as fp:
-                    head = fp.read(2048)
+                    raw = fp.read()
             except OSError:
                 continue
-            m = re.search(r'^title:\s*["\']?([^"\'\n]+)["\']?', head, re.MULTILINE)
-            if m and normalize_title(m.group(1)) == norm:
-                matches.append({"path": rel, "title": m.group(1).strip(),
+            fm = re.match(r"^---\n(.*?)\n---", raw, re.DOTALL)
+            if not fm:
+                continue
+            # Match the indexer's top-level title semantics, but inspect the
+            # complete frontmatter, not an arbitrary prefix or body text.
+            title = None
+            for line in fm.group(1).splitlines():
+                if line.startswith("title:"):
+                    title = line.split(":", 1)[1].strip().strip("\"'")
+            if title is not None and normalize_title(title) == norm:
+                matches.append({"path": rel, "title": title,
                                 "reason": "same-title"})
     return matches
 

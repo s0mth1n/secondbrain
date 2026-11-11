@@ -77,6 +77,21 @@ class CaptureTitleRaceTests(unittest.TestCase):
         out = self.store.create_note(str(self.vault), 'note', 'forced', title='Shared title', force=True)
         self.assertTrue((self.vault/out['path']).is_file())
 
+    def test_title_after_long_frontmatter_is_not_missed(self):
+        path = self.vault/'brain/notes/long.md'
+        path.write_text('---\ndescription: "' + 'x'*2300 +
+                        '"\ntitle: "Shared title"\n---\nBody.\n')
+        subprocess.run([sys.executable, str(EXEC/'indexer.py'), '--rebuild', str(self.vault)],
+                       check=True, capture_output=True)
+        with self.assertRaises(self.store.DuplicateError):
+            self.store.create_note(str(self.vault), 'note', 'different', title='Shared title')
+
+    def test_body_title_line_does_not_create_false_conflict(self):
+        (self.vault/'brain/notes/body.md').write_text(
+            '---\ntitle: "Different title"\n---\ntitle: "Shared title"\n')
+        out = self.store.create_note(str(self.vault), 'note', 'new', title='Shared title')
+        self.assertTrue((self.vault/out['path']).is_file())
+
     def test_deleted_index_row_does_not_create_false_title_conflict(self):
         with mock.patch.object(self.store, '_fts_upsert', lambda *a: None):
             p = self.store.create_note(str(self.vault), 'note', 'old', title='Old title')['path']
