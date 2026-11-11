@@ -66,6 +66,9 @@ TOOLS = [
                 "type": {"type": "string",
                          "description": "decision|lesson|note|reference|idea"},
                 "tag": {"type": "string"},
+                "strict": {"type": "boolean", "default": False,
+                           "description": "Require every supplied lexical query term. Use short keywords; "
+                                          "no OR relaxation or semantic inference. Default false."},
                 "status": {"type": "string", "enum": ["active", "superseded", "deprecated", "all"],
                            "default": "all"},
             },
@@ -181,6 +184,11 @@ def call_tool(name, arguments):
         if status not in ("active", "superseded", "deprecated", "all"):
             return _tool_text("status must be active, superseded, deprecated or all", True)
         cmd += ["--status", status]
+        strict = args.get("strict", False)
+        if type(strict) is not bool:
+            return _tool_text("strict must be a boolean", True)
+        if strict:
+            cmd += ["--strict"]
         if args.get("plane"):
             cmd += ["--plane", args["plane"]]
         if args.get("type"):

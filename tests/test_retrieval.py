@@ -162,6 +162,33 @@ Use [[exact-gpu-hang]] when debugging a freeze.
         self.assertEqual([row["path"] for row in rows].count("brain/lessons/weak-but-real.md"), 1)
         self.assertFalse(any(abs(float(row["score"])) < 1e-3 for row in rows))
 
+    def test_explicit_strict_disables_relaxation_without_changing_default(self):
+        default = self.search('UnknownSubject gpu', '--format', 'json')
+        strict = self.search('UnknownSubject gpu', '--strict', '--format', 'json')
+        self.assertTrue(json.loads(default.stdout))
+        self.assertEqual(strict.returncode, 0, strict.stderr)
+        self.assertEqual(json.loads(strict.stdout), [])
+        known = self.search('exact gpu', '--strict', '--status', 'active', '--format', 'json')
+        self.assertEqual([r['path'] for r in json.loads(known.stdout)],
+                         ['brain/lessons/exact-gpu-hang.md'])
+        plain = self.search('gpu', '--format', 'json')
+        single = self.search('gpu', '--strict', '--format', 'json')
+        self.assertEqual(json.loads(single.stdout), json.loads(plain.stdout))
+        # Operators are literal data, never query syntax that can broaden strict.
+        literal = self.search('gpu OR UnknownSubject', '--strict', '--format', 'json')
+        self.assertEqual(json.loads(literal.stdout), [])
+
+    def test_strict_graph_neighbors_must_match_all_terms_too(self):
+        neighbor = self.vault / 'brain/lessons/neighbor.md'
+        neighbor.write_text('# Neighbor\nRelated to [[exact-gpu-hang]].\nOnly gpu evidence.\n')
+        subprocess.run([sys.executable, str(self.execution / 'indexer.py'), '--rebuild', str(self.vault)],
+                       env={**os.environ, 'SECOND_BRAIN_DIR': str(self.vault)},
+                       check=True, capture_output=True)
+        proc = self.search('exact i915', '--strict', '--hops', '1', '--format', 'json')
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual([r['path'] for r in json.loads(proc.stdout)],
+                         ['brain/lessons/exact-gpu-hang.md'])
+
     def test_search_preserves_status_and_type_filters(self):
         result = self.search("exact", "gpu", "--limit", "8", "--format", "json", "--status", "active")
         self.assertIn("brain/lessons/exact-gpu-hang.md", [row["path"] for row in json.loads(result.stdout)])

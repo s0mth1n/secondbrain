@@ -767,6 +767,28 @@ class HermesProviderTests(VaultCase):
         finally:
             os.environ.pop("HERMES_HOME", None)
 
+    def test_hermes_search_strict_is_opt_in_and_validates_boolean(self):
+        plugin = self.load_provider(); reg = []
+        class Ctx:
+            def register_memory_provider(self, provider): reg.append(provider)
+        plugin.register(Ctx()); prov = reg[0]
+        prov.initialize('strict-test', hermes_home=str(Path(self.tmp.name) / 'hh'), cwd=str(self.vault))
+        self.store.create_note(str(self.vault), 'note', 'aster-owner', title='Aster owner',
+                               body='Aster owner is Mira.', actor='t', source='t')
+        default = json.loads(prov.handle_tool_call('secondbrain_search', {'query': 'AbsentProject owner'}))
+        self.assertTrue(default)
+        strict = json.loads(prov.handle_tool_call('secondbrain_search', {
+            'query': 'AbsentProject owner', 'strict': True}))
+        self.assertEqual(strict, [])
+        known = json.loads(prov.handle_tool_call('secondbrain_search', {'query': 'Aster owner', 'strict': True}))
+        self.assertEqual(len(known), 1)
+        for invalid in ('false', 0, 1, None, []):
+            result = json.loads(prov.handle_tool_call('secondbrain_search', {'query': 'Aster owner', 'strict': invalid}))
+            self.assertIn('error', result)
+        schema = next(s for s in prov.get_tool_schemas() if s['name']=='secondbrain_search')
+        self.assertEqual(schema['parameters']['properties']['strict']['type'], 'boolean')
+        prov.shutdown()
+
     def test_background_capture_lifecycle(self):
         import threading, time
         plugin = self.load_provider()

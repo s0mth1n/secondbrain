@@ -242,6 +242,25 @@ import test_mcp_server as mcp_tests
 
 
 class McpSearchEligibilityTests(mcp_tests.McpServerMixin, unittest.TestCase):
+    def test_mcp_strict_is_explicit_boolean_and_keeps_normal_search(self):
+        p = self.vault / 'brain/notes/owner.md'; p.parent.mkdir(parents=True)
+        p.write_text('---\ntitle: Aster owner\nwiki_key: aster\ntruth_state: active\n---\nAster owner is Mira.\n')
+        subprocess.run([sys.executable, str(self.execution / 'indexer.py'), '--rebuild', str(self.vault)],
+                       env={**os.environ, 'SECOND_BRAIN_DIR': str(self.vault)}, check=True,
+                       capture_output=True)
+        self.request('initialize', {'protocolVersion': '2025-06-18'})
+        default, error = self.call_tool('memory_search', {'query': 'AbsentProject owner'})
+        self.assertFalse(error); self.assertTrue(default)
+        rows, error = self.call_tool('memory_search', {'query': 'AbsentProject owner', 'strict': True})
+        self.assertFalse(error); self.assertEqual(rows, [])
+        rows, error = self.call_tool('memory_search', {'query': 'Aster owner', 'strict': True})
+        self.assertFalse(error); self.assertEqual([r['path'] for r in rows], ['brain/notes/owner.md'])
+        rows, error = self.call_tool('memory_search', {'query': 'AbsentProject owner', 'strict': False})
+        self.assertFalse(error); self.assertEqual(rows, default)
+        for invalid in ('false', 0, 1, None, []):
+            _, error = self.call_tool('memory_search', {'query': 'Aster owner', 'strict': invalid})
+            self.assertTrue(error)
+
     def test_status_is_explicit_current_or_historical_and_invalid_is_rejected(self):
         for name, state in (("current", "active"), ("replaced", "superseded"),
                             ("retired", "deprecated")):

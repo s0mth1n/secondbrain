@@ -34,9 +34,11 @@ INCLUDE_DOCS=false
 INCLUDE_RELAY=false
 NO_TEMPORAL=true
 NO_LOG=true
+STRICT=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --strict) STRICT=true; shift ;;
         --limit)  LIMIT="$2"; shift 2 ;;
         --hops)   HOPS="$2"; shift 2 ;;
         --format) FORMAT="$2"; shift 2 ;;
@@ -54,7 +56,7 @@ while [[ $# -gt 0 ]]; do
         --log-access) NO_LOG=false; shift ;;
         --no-temporal) NO_TEMPORAL=true; shift ;;
         --no-log) NO_LOG=true; shift ;;
-        --help)   echo "Usage: $0 <query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type <type>] [--tag <tag>] [--status active|superseded|deprecated|all] [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay] [--temporal] [--log-access] [--no-temporal] [--no-log]"; exit 0 ;;
+        --help)   echo "Usage: $0 <query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type <type>] [--tag <tag>] [--status active|superseded|deprecated|all] [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay] [--temporal] [--log-access] [--no-temporal] [--no-log] [--strict]"; exit 0 ;;
         *)        QUERY="${QUERY:+$QUERY }$1"; shift ;;
     esac
 done
@@ -69,11 +71,11 @@ esac
     "${SCRIPT_DIR}/build-fts.sh" --rebuild "$VAULT_DIR" >&2
 }
 
-python3 - "$FTS_DB" "$QUERY" "$LIMIT" "$FORMAT" "$TYPE_FILTER" "$TAG_FILTER" "$STATUS_FILTER" "$PLANE_FILTER" "$HOPS" "$INCLUDE_GENERATED" "$INCLUDE_READMES" "$INCLUDE_RAW" "$INCLUDE_DOCS" "$INCLUDE_RELAY" "$NO_TEMPORAL" "$NO_LOG" <<'PYEOF'
+python3 - "$FTS_DB" "$QUERY" "$LIMIT" "$FORMAT" "$TYPE_FILTER" "$TAG_FILTER" "$STATUS_FILTER" "$PLANE_FILTER" "$HOPS" "$INCLUDE_GENERATED" "$INCLUDE_READMES" "$INCLUDE_RAW" "$INCLUDE_DOCS" "$INCLUDE_RELAY" "$NO_TEMPORAL" "$NO_LOG" "$STRICT" <<'PYEOF'
 import sys, sqlite3, json, datetime, time, re
 from pathlib import Path
 
-db_path, query, limit, fmt, type_filter, tag_filter, status_filter, plane_filter, hops_str, include_generated, include_readmes, include_raw, include_docs, include_relay, no_temporal, no_log = sys.argv[1:17]
+db_path, query, limit, fmt, type_filter, tag_filter, status_filter, plane_filter, hops_str, include_generated, include_readmes, include_raw, include_docs, include_relay, no_temporal, no_log, strict = sys.argv[1:18]
 limit = int(limit)
 hops = int(hops_str) if hops_str else 0
 include_generated = include_generated == "true"
@@ -83,6 +85,7 @@ include_docs = include_docs == "true"
 include_relay = include_relay == "true"
 no_temporal = no_temporal == "true"
 no_log = no_log == "true"
+strict = strict == "true"
 now_epoch = time.time()
 
 # Experimental opt-in temporal heuristic, NOT bi-temporal fact tracking:
@@ -211,7 +214,7 @@ except sqlite3.OperationalError:
 
 # Tier 2: If strict query returned fewer than limit, relax to BM25-ranked OR query
 strict_paths = {r["path"] for r in rows}
-if len(rows) < limit and len(clean_terms) > 1:
+if not strict and len(rows) < limit and len(clean_terms) > 1:
     or_query = " OR ".join(clean_terms)
     where_clauses_or = list(where_clauses)
     params_or = list(params)
@@ -244,7 +247,7 @@ if len(rows) < limit and len(clean_terms) > 1:
         pass
 
 # A strict query can be empty while its OR relaxation has useful candidates.
-if not rows and len(clean_terms) > 1:
+if not strict and not rows and len(clean_terms) > 1:
     fallback_query = '"%s"' % query.replace('"', '""')
     fallback_params = list(params)
     fallback_params[0] = fallback_query
@@ -345,6 +348,10 @@ if hops > 0 and result_rows:
             nb_placeholders = ",".join("?" for _ in nb_paths)
             graph_where = ["path IN ({})".format(nb_placeholders)]
             graph_params = list(nb_paths)
+            if strict:
+                # Explicit all-term selection applies to graph neighbors too.
+                graph_where.append("vault MATCH ?")
+                graph_params.append(fts_query)
             if type_filter:
                 type_dir = type_filter
                 if type_filter in ["decision", "lesson", "note", "reference", "idea"]:

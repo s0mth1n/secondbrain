@@ -181,7 +181,7 @@ case "${1:-help}" in
         echo ""
         echo "Usage:"
         echo "  sb context <project> [--agent <name>] [--max-tokens N]  (Bounded LLM working context injection)"
-        echo "  sb search <query> [--hops N] [--limit N] [--type ...] [--status active|superseded|deprecated|all]"
+        echo "  sb search <query> [--hops N] [--limit N] [--type ...] [--status active|superseded|deprecated|all] [--strict]"
         echo "  sb lineage <slug> [--tree | --mermaid | --json]         (Trace decision evolution)"
         echo "  sb suggest <slug> [--auto-wire] [--top-k N]             (Discover latent semantic graph links)"
         echo "  sb stats [--json]                                       (Knowledge graph topology & density metrics)"
