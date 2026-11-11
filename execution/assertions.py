@@ -326,8 +326,8 @@ def checked_row(vault, event, retracted, at):
     return row
 
 
-def output_limits(limit, max_bytes, offset):
-    if type(limit) is not int or not 1 <= limit <= 200 or type(max_bytes) is not int or not 1 <= max_bytes <= 64000 or type(offset) is not int or offset < 0:
+def output_limits(limit, max_bytes, offset, maximum=64000):
+    if type(limit) is not int or not 1 <= limit <= 200 or type(max_bytes) is not int or not 1 <= max_bytes <= maximum or type(offset) is not int or offset < 0:
         raise ValueError('invalid output limits')
 
 
@@ -361,7 +361,7 @@ def search(vault, query, subject_id=None, predicate=None, valid_at=None,
     terms = sorted(set(lexical_tokens(query)))
     if not terms or len(terms) > 32:
         raise ValueError('query requires 1..32 distinct Unicode word tokens')
-    output_limits(limit, max_bytes, offset)
+    output_limits(limit, max_bytes, offset, maximum=131072)
     if retraction not in ('all', 'unretracted', 'retracted') or integrity not in ('all', 'match', 'needs_review') or validity_filter not in ('all', 'known_inside', 'known_outside', 'unknown'):
         raise ValueError('invalid search status filter')
     at = instant(valid_at)
@@ -399,10 +399,14 @@ def search(vault, query, subject_id=None, predicate=None, valid_at=None,
             rows.append(row)
         rows.sort(key=lambda row: (-row['lexical_field_score'], row['id']))
         result = page_rows(rows, limit, max_bytes, offset)
+        next_index = offset + len(result['records'])
+        required = len(canonical(rows[next_index]).encode('utf-8')) if next_index < len(rows) else None
+        result.update(next_record_bytes=required, maximum_record_byte_budget=131072,
+                      next_record_exceeds_maximum=required is not None and required > 131072)
         result.update(query_terms=terms, matching='all distinct exact tokens across the six documented fields; NFKC+casefold; no substring, stemming or semantic inference',
                       ordering='number of fields containing any query token descending, then opaque event ID ascending; not confidence or chronology',
                       filters={'retraction': retraction, 'integrity': integrity, 'validity': validity_filter, 'valid_at': at},
-                      pagination='not a concurrent snapshot; zero-progress byte-blocked page requires larger max_bytes',
+                      pagination='not a concurrent snapshot; byte-blocked page reports next_record_bytes; raise max_bytes up to maximum_record_byte_budget. No record is silently skipped.',
                       side_effects='may create .secondbrain/write.lock; no canonical events/index/Git/access log')
         return result
 

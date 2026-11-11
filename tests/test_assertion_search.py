@@ -108,6 +108,31 @@ class AssertionSearchTests(unittest.TestCase):
         (self.vault/'.assertions/corruption.json').write_text('{bad')
         with self.assertRaises((ValueError,json.JSONDecodeError)):a.search(self.vault,'no matches',limit=1)
 
+    def test_legal_large_event_fits_expanded_explicit_maximum(self):
+        self.source.write_text('界'*8000+' runtime',encoding='utf-8')
+        evidence=a.evidence(self.vault,'brain/notes/source.md','界'*8000)
+        payload={**evidence,'subject_id':self.sid,'predicate':'runtime','value':'界'*600,
+                 'claim_kind':'reported_claim','scope':'界'*1000}
+        event=a.write(self.vault,'assert',payload,'界'*512,'界'*512)['event']
+        self.assertLessEqual(len((a.canonical(event)+'\n').encode()),a.MAX_EVENT_BYTES)
+        blocked=a.search(self.vault,'runtime',subject_id=self.sid,max_bytes=1)
+        self.assertTrue(blocked['page_blocked_by_record_bytes'])
+        self.assertFalse(blocked['next_record_exceeds_maximum'])
+        records=[];offset=0
+        for _ in range(4):
+            page=a.search(self.vault,'runtime',subject_id=self.sid,max_bytes=131072,limit=1,offset=offset)
+            records.extend(page['records'])
+            if page['complete']:break
+            self.assertGreater(page['next_offset'],offset)
+            offset=page['next_offset']
+        self.assertIn(event['id'],{r['id'] for r in records})
+        large=next(r for r in records if r['id']==event['id'])
+        self.assertEqual(large['payload']['quote'],'界'*8000)
+        self.assertLessEqual(len(a.canonical(large).encode()),131072)
+        with self.assertRaises(ValueError):a.search(self.vault,'runtime',max_bytes=131073)
+        # Existing get retains its original budget contract.
+        with self.assertRaises(ValueError):a.query(self.vault,self.sid,max_bytes=64001)
+
     def test_empty_store_lock_side_effect_is_explicit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

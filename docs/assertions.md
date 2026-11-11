@@ -313,12 +313,18 @@ explicit RFC3339 `valid_at`. Bounds remain unknown when null, not open-ended;
 known_inside requires both bounds. Filters do not assess contradictions or
 truth. `match` plus `unretracted` still is not verified current-world support.
 
-Same limit 1..200, UTF-8 whole-record byte budget 1..64000 and nonnegative offset
-as get. `total_matching` is AFTER explicit filters. `complete`, `truncated` and
+Limit remains 1..200 and offset nonnegative. Search supports a UTF-8
+whole-record byte budget 1..131072 (default16000), wider than get's unchanged
+64000 maximum. This accommodates every admissible <=65536byte event plus
+bounded subject/object display labels and status metadata. `total_matching` is AFTER explicit filters. `complete`, `truncated` and
 `next_offset` report paging, not exhaustive semantic relevance. If one record
 cannot fit the page budget, no partial record/quote is returned:
 `page_blocked_by_record_bytes:true`, `complete:false`, and same `next_offset`.
-Raise the budget rather than looping blindly. An offset beyond the result set
+The response reports `next_record_bytes` and `maximum_record_byte_budget`
+131072, plus `next_record_exceeds_maximum` rather than blindly recommending an
+impossible increase. Raise to the reported next-record size within the maximum;
+no admissible event is silently skipped. A true above-maximum record would be a
+terminal contract limitation to report, not an instruction to loop or clip. An offset beyond the result set
 returns an empty complete page. Top-level metadata is outside the record byte
 budget. No concurrent immutable snapshot pagination is promised.
 

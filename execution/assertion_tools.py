@@ -28,7 +28,7 @@ for _name, _op in ASSERTION_OPS.items():
                   "integrity": {"type": "string", "enum": ["all", "match", "needs_review"], "default": "all"},
                   "validity_filter": {"type": "string", "enum": ["all", "known_inside", "known_outside", "unknown"], "default": "all"},
                   "limit": {"type": "integer", "minimum": 1, "maximum": 200},
-                  "max_bytes": {"type": "integer", "minimum": 1, "maximum": 64000},
+                  "max_bytes": {"type": "integer", "minimum": 1, "maximum": 131072},
                   "offset": {"type": "integer", "minimum": 0}}
         _required = ["query"]
     elif _op == "evidence":
