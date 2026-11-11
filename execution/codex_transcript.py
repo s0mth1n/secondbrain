@@ -171,7 +171,10 @@ def _resolve_transcript(path):
 
 def _open_no_follow(resolved):
     try:
-        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK keeps a FIFO (or other special file) at a rollout-named
+        # path from blocking the hook on open; it is ignored for regular
+        # files, and the fstat below refuses anything that is not regular.
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         # ELOOP for a symlinked transcript, ENOENT for a missing one: both are
         # refusals, never parse attempts.
@@ -343,10 +346,11 @@ def parse_rollout(path, *, session_id, agent_id="", trigger=""):
             if text is None:
                 counts["empty"] += 1
                 continue
-            if text_bytes + len(text) > MAX_TEXT_BYTES or len(messages) >= MAX_MESSAGES:
+            encoded = len(text.encode("utf-8"))
+            if text_bytes + encoded > MAX_TEXT_BYTES or len(messages) >= MAX_MESSAGES:
                 truncated = True
                 break
-            text_bytes += len(text)
+            text_bytes += encoded
             msg = {"role": role, "content": text}
             ts = rec.get("timestamp")
             if isinstance(ts, str) and ts:

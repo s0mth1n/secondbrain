@@ -311,6 +311,42 @@ class RolloutCase(unittest.TestCase):
         finally:
             self.ct.MAX_ROLLOUT_BYTES, self.ct.MAX_TEXT_BYTES = old_bytes, old_text
 
+    def test_text_cap_counts_utf8_bytes_not_chars(self):
+        old = self.ct.MAX_TEXT_BYTES
+        self.ct.MAX_TEXT_BYTES = 10
+        try:
+            path = self.rollout([_meta_line(), _msg("user", "\u00e9" * 8)])  # 8 chars, 16 bytes
+            messages, meta = self.parse(path)
+            self.assertEqual(messages, [])
+            self.assertFalse(meta["complete"])
+            self.ct.MAX_TEXT_BYTES = 20
+            path = self.rollout([_meta_line(), _msg("user", "\u00e9" * 8)])  # 16 bytes fits
+            messages, meta = self.parse(path)
+            self.assertEqual([m["content"] for m in messages], ["\u00e9" * 8])
+            self.assertTrue(meta["complete"])
+        finally:
+            self.ct.MAX_TEXT_BYTES = old
+
+    def test_fifo_at_rollout_path_refused_without_blocking(self):
+        import signal
+        fifo = self.sessions / f"rollout-fifo-{TID}.jsonl"
+        os.mkfifo(fifo)
+
+        class _Timeout(Exception):
+            pass
+
+        def _alarm(signum, frame):
+            raise _Timeout()
+
+        old = signal.signal(signal.SIGALRM, _alarm)
+        signal.alarm(5)
+        try:
+            with self.assertRaises(self.ct.RefusedTranscript):
+                self.parse(str(fifo))  # would block forever on a plain O_RDONLY open
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old)
+
     def test_guardian_and_empty_messages_skipped(self):
         path = self.rollout([
             _meta_line(),
