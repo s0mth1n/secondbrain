@@ -24,6 +24,8 @@ WHAT EACH EVENT DOES
                   distinct prompt per session).
   turn_end        stages the exchange as a RAW CAPTURE.
   session_end     stages a closing marker as a raw capture.
+  pre_compress    archives the uncompressed transcript evidence durably
+                  (see TRANSCRIPT CHECKPOINTS).
 
 TRUST MODEL
   Raw captures are written to .secondbrain/captures/*.jsonl: local, gitignored,
@@ -36,6 +38,25 @@ TRUST MODEL
   `sb captures promote`, which goes through store.create_note (dedup, lock,
   provenance). Nothing here commits to git and nothing here writes under
   brain/ on its own.
+
+TRANSCRIPT CHECKPOINTS (opt-in, default off)
+  With "checkpoint": true in .secondbrain/harness.json, a harness with a
+  pre-compaction boundary (Hermes checkpoint API v2) archives the normalized
+  pre-compression transcript evidence through checkpoint_transcript() before
+  the lossy rewrite. Checkpoints are raw evidence too:
+  .secondbrain/transcript-checkpoints/ (mode 0700, gitignored, never indexed,
+  searched, recalled or promoted automatically). Records are position-keyed
+  per session (ordered segments): an exact retry writes nothing, a grown
+  transcript appends only the new tail, repeated messages keep their order,
+  and a divergent (rewritten or compacted) transcript starts a new segment.
+  Appends are lock-serialized, fsynced and re-verified before the caller is
+  told success; a crash before fsync can leave a torn tail, which the next
+  checkpoint truncates back to the last complete record (never glues onto
+  it). Symlinked checkpoint dirs/files are refused. Any failure raises
+  CheckpointError, so a host running a fail-closed compaction gate keeps the
+  uncompressed transcript. Durability is the local filesystem of one machine:
+  not off-device backup, not curated memory. Prune explicitly with
+  `sb checkpoints prune`; nothing deletes checkpoints automatically.
 
 FAIL-OPEN
   A hook must never break the harness. Errors are logged to
@@ -54,6 +75,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -95,6 +117,9 @@ DEFAULTS = {
     "retention_days": 30,          # used ONLY by explicit `sb captures prune`; nothing deletes automatically
     "max_capture_file_bytes": 5_000_000,    # per-day capture file cap
     "max_captures_total_bytes": 50_000_000,  # whole captures dir cap
+    "checkpoint": False,  # transcript checkpoints are opt-in
+    "max_checkpoint_session_bytes": 20_000_000,   # per-session checkpoint file cap
+    "max_checkpoints_total_bytes": 200_000_000,   # whole transcript-checkpoints dir cap
     "max_log_bytes": 200_000,
 }
 
@@ -546,6 +571,266 @@ def _iter_captures(vault, days=None):
 
 def _existing_ids(vault, days=2):
     return {r.get("id") for r in _iter_captures(vault, days=days)}
+
+
+# --------------------------------------------- transcript checkpoints -------
+
+class CheckpointError(RuntimeError):
+    """A pre-compression transcript checkpoint could not be committed."""
+
+
+def checkpoints_dir(vault):
+    return os.path.join(state_dir(vault), "transcript-checkpoints")
+
+
+def _redact_value(value):
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    return value
+
+
+def _canonical_json(obj):
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _checkpoint_path(vault, harness, session_id):
+    key = hashlib.sha256(_canonical_json([harness, session_id]).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(checkpoints_dir(vault), f"ckpt-{key}.jsonl")
+
+
+def _parse_checkpoint_bytes(data, strict=False):
+    """Parse checkpoint JSONL bytes into (marker ids, segments).
+
+    segments maps seg -> message digests in seq order. strict=True raises on
+    any unparsable line (used for post-write verification)."""
+    markers, segments = set(), {}
+    for line in data.split(b"\n"):
+        if not line:
+            continue
+        try:
+            r = json.loads(line)
+        except ValueError:
+            if strict:
+                raise
+            continue
+        if r.get("kind") == "message":
+            segments.setdefault(r.get("seg", 0), []).append((r.get("seq", 0), r.get("id")))
+        elif r.get("kind") == "checkpoint" and r.get("id"):
+            markers.add(r["id"])
+    return markers, {seg: [mid for _, mid in sorted(rows)] for seg, rows in segments.items()}
+
+
+def _scan_checkpoint_file(path):
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        data = b""
+    return _parse_checkpoint_bytes(data)
+
+
+def checkpoint_transcript(vault, harness, session_id, project, messages, *,
+                          require_checkpoint=False, parent_session_id="", cfg=None):
+    """Archive pre-compression transcript evidence; return the checkpoint id.
+
+    Position-keyed per (harness, session): an exact retry writes nothing and
+    returns the same id; a grown transcript appends only the new tail;
+    repeated messages keep their order; a divergent transcript (rewound or
+    compacted away) starts a new segment. Raises CheckpointError on any
+    failure - a host with a fail-closed compaction gate relies on the raise
+    to keep the uncompressed transcript.
+    """
+    cfg = cfg or load_config(vault)
+    if not cfg["hooks"] or not cfg["capture"]:
+        raise CheckpointError("secondbrain capture is disabled")
+    if not cfg["checkpoint"]:
+        raise CheckpointError("transcript checkpoints are off; opt in with "
+                              '"checkpoint": true in .secondbrain/harness.json')
+    if not session_id:
+        raise CheckpointError("missing session identity for transcript checkpoint")
+    root = state_dir(vault)
+    d = checkpoints_dir(vault)
+    if os.path.islink(d):
+        raise CheckpointError("checkpoint dir is a symlink; refusing to write outside the vault")
+    created_dir = not os.path.exists(d)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if not os.path.realpath(d).startswith(os.path.realpath(root) + os.sep):
+        raise CheckpointError("checkpoint dir escapes the vault state dir")
+    if created_dir:
+        os.chmod(d, 0o700)
+    path = _checkpoint_path(vault, harness, session_id)
+    safe = [_redact_value(m) for m in (messages or []) if isinstance(m, dict)]
+    digest = hashlib.sha256(_canonical_json(safe).encode("utf-8")).hexdigest()[:16]
+    with _lock(vault, "checkpoints.lock"):
+        # One no-follow dir fd + one no-follow regular-file fd cover repair,
+        # scan, append and verification: no path re-resolution between checks
+        # and use, and a symlinked dir or file is refused before any byte is
+        # read, written or truncated.
+        try:
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise CheckpointError(f"checkpoint dir refused: {type(exc).__name__}")
+        try:
+            dst = os.fstat(dfd)
+            if not stat.S_ISDIR(dst.st_mode):
+                raise CheckpointError("checkpoint path is not a directory")
+            if dst.st_mode & 0o777 != 0o700:
+                os.fchmod(dfd, 0o700)  # tighten pre-existing loose dirs
+            name = os.path.basename(path)
+            try:
+                fd = os.open(name, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                             0o600, dir_fd=dfd)
+            except OSError as exc:
+                raise CheckpointError(f"checkpoint file refused: {type(exc).__name__}")
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise CheckpointError("checkpoint file is not a regular file")
+                data = os.pread(fd, fst.st_size, 0) if fst.st_size else b""
+                if data and not data.endswith(b"\n"):
+                    # A crash before fsync left an uncommitted partial line:
+                    # truncate back to the last complete record, never glue.
+                    last = data.rfind(b"\n")
+                    data = data[:last + 1] if last >= 0 else b""
+                    os.ftruncate(fd, len(data))
+                    _log(vault, "checkpoint: dropped uncommitted torn tail")
+                markers, segments = _parse_checkpoint_bytes(data)
+                if digest in markers:
+                    return digest
+                current = max(segments) if segments else -1
+                base = segments.get(current, []) if current >= 0 else []
+                mds = [hashlib.sha256(_canonical_json(m).encode("utf-8")).hexdigest()[:16]
+                       for m in safe]
+                if current >= 0 and len(base) <= len(mds) and base == mds[:len(base)]:
+                    seg, start = current, len(base)  # grown transcript: append only the tail
+                else:
+                    seg, start = current + 1, 0      # divergent transcript: new segment
+                out = [{"kind": "message", "seg": seg, "seq": start + i, "id": mid,
+                        "message": m}
+                       for i, (mid, m) in enumerate(zip(mds[start:], safe[start:]))]
+                marker = {"kind": "checkpoint", "id": digest, "seg": seg,
+                          "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                          "harness": harness, "session_id": session_id, "project": project,
+                          "messages": len(safe), "require_checkpoint": bool(require_checkpoint),
+                          "trust": "raw-unreviewed"}
+                if parent_session_id:
+                    marker["parent_session_id"] = parent_session_id
+                out.append(marker)
+                payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in out) + "\n"
+                           ).encode("utf-8")
+                total = 0
+                for n in os.listdir(dfd):
+                    try:
+                        nst = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(nst.st_mode):
+                        total += nst.st_size
+                if (len(data) + len(payload) > cfg["max_checkpoint_session_bytes"]
+                        or total + len(payload) > cfg["max_checkpoints_total_bytes"]):
+                    raise CheckpointError(
+                        "checkpoint size cap reached; prune with `sb checkpoints prune`")
+                try:
+                    pos = 0
+                    while pos < len(payload):
+                        pos += os.write(fd, payload[pos:])
+                    os.fsync(fd)
+                    os.fsync(dfd)
+                    # Acknowledge only a state that parses completely and
+                    # contains the checkpoint marker.
+                    vdata = os.pread(fd, os.fstat(fd).st_size, 0)
+                    if not vdata.endswith(b"\n"):
+                        raise CheckpointError("checkpoint verification failed: torn state")
+                    if digest not in _parse_checkpoint_bytes(vdata, strict=True)[0]:
+                        raise CheckpointError("checkpoint verification failed: marker missing")
+                except CheckpointError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    raise CheckpointError(
+                        f"checkpoint write/verify failed: {type(exc).__name__}")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+    return digest
+
+
+def prune_checkpoints(vault, days=None, cfg=None):
+    """Explicitly delete checkpoint files last modified more than `days` ago."""
+    cfg = cfg or load_config(vault)
+    days = cfg["retention_days"] if days is None else days
+    cutoff = time.time() - days * 86400
+    removed = []
+    d = checkpoints_dir(vault)
+    # Same lock as checkpoint_transcript: pruning mid-checkpoint could delete
+    # an acknowledged archive and let the append recreate it tail-only.
+    with _lock(vault, "checkpoints.lock"):
+        try:
+            if os.path.islink(d):
+                return removed
+            for name in sorted(os.listdir(d)):
+                p = os.path.join(d, name)
+                try:
+                    if (name.endswith(".jsonl") and not os.path.islink(p)
+                            and os.path.getmtime(p) < cutoff):
+                        os.unlink(p)
+                        removed.append(name)
+                except OSError:
+                    continue
+        except OSError:
+            pass
+    return removed
+
+
+def _checkpoint_stats(vault):
+    d = checkpoints_dir(vault)
+    try:
+        if os.path.islink(d):
+            return {"dir": d, "error": "symlink refused"}
+        files = [n for n in os.listdir(d) if n.endswith(".jsonl")]
+        size = sum(os.path.getsize(os.path.join(d, n)) for n in files)
+        return {"dir": d, "files": len(files), "bytes": size}
+    except OSError:
+        return {"dir": d, "files": 0, "bytes": 0}
+
+
+def checkpoints_main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = argv.pop(0) if argv else "list"
+    vault = vault_root()
+    ap = argparse.ArgumentParser(prog=f"sb checkpoints {cmd}")
+    if cmd == "list":
+        ap.parse_args(argv)
+        d = checkpoints_dir(vault)
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            names = []
+        for name in names:
+            p = os.path.join(d, name)
+            if not name.endswith(".jsonl") or os.path.islink(p):
+                continue
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            markers, segments = _scan_checkpoint_file(p)
+            ts = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc)
+            print(f"{name}  {st.st_size:>10}B  {len(markers)} checkpoints  "
+                  f"{sum(len(s) for s in segments.values())} messages  "
+                  f"{ts:%Y-%m-%d %H:%M}Z")
+        return 0
+    if cmd == "prune":
+        ap.add_argument("--days", type=int, default=None)
+        a = ap.parse_args(argv)
+        print("removed:", ", ".join(prune_checkpoints(vault, a.days)) or "nothing")
+        return 0
+    print("usage: sb checkpoints list|prune [--days N]", file=sys.stderr)
+    return 2
 
 
 def _promotions(vault):
@@ -1010,7 +1295,9 @@ def status(vault=None):
             "configuration": {"valid": not bool(cfg["config_error"]),
                               "error": cfg["config_error"] or None,
                               "hooks_enabled": cfg["hooks"], "capture_enabled": cfg["capture"],
-                              "recall_enabled": cfg["recall"]}}
+                              "recall_enabled": cfg["recall"],
+                              "checkpoint_enabled": cfg["checkpoint"]},
+            "transcript_checkpoints": _checkpoint_stats(vault)}
 
 
 def install(name, vault=None, apply=False, target=None, experimental=False):
@@ -1183,6 +1470,8 @@ if __name__ == "__main__":
         sys.exit(run_hook(rest))
     if mode == "harness":
         sys.exit(main(rest))
+    if mode == "checkpoints":
+        sys.exit(checkpoints_main(rest))
     if mode == "captures":
         sys.exit(captures_main(rest))
     print("usage: harness.py hook|harness|captures ...", file=sys.stderr)

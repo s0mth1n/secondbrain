@@ -70,7 +70,6 @@ def _load_core(vault: str):
 
 
 class SecondBrainProvider(MemoryProvider):
-    pre_compress_checkpoint_api_version = 1
 
     def __init__(self) -> None:
         self._vault = ""
@@ -83,6 +82,7 @@ class SecondBrainProvider(MemoryProvider):
         self._thread: Optional[threading.Thread] = None
         self._capture_lock = threading.Lock()
         self._home = ""
+        self._parent_session = ""
 
     # -- identity / availability ------------------------------------------
     @property
@@ -96,6 +96,7 @@ class SecondBrainProvider(MemoryProvider):
         self._home = kwargs.get("hermes_home", "") or os.environ.get("HERMES_HOME", "")
         self._vault = _find_vault(self._home)
         self._session = session_id
+        self._parent_session = kwargs.get("parent_session_id") or ""
         self._primary = kwargs.get("agent_context", "primary") == "primary"
         cwd = kwargs.get("cwd") or ""
         self._cwd = cwd
@@ -173,6 +174,45 @@ class SecondBrainProvider(MemoryProvider):
 
     def on_session_switch(self, new_session_id: str, **kwargs) -> None:
         self._session = new_session_id
+        if "parent_session_id" in kwargs:
+            self._parent_session = kwargs.get("parent_session_id") or ""
+
+    # -- pre-compress checkpoint (opt-in; durable; fail-closed capable) ------
+    @property
+    def pre_compress_checkpoint_api_version(self) -> int:
+        # Advertise the fail-closed checkpoint contract only while archiving is
+        # actually enabled (hooks + capture + the "checkpoint" opt-in). An
+        # armed host gate then fails closed on its own clear error instead of
+        # trusting a provider that would archive nothing.
+        core = self._core
+        if not core or not self._vault:
+            return 1
+        try:
+            cfg = core.load_config(self._vault)
+        except Exception:
+            return 1
+        return 2 if (cfg["hooks"] and cfg["capture"] and cfg["checkpoint"]) else 1
+
+    def on_pre_compress(self, messages: list, *, require_checkpoint: bool = False) -> str:
+        # Checkpointing disabled (the default): claim nothing, archive nothing.
+        if self.pre_compress_checkpoint_api_version < 2:
+            return ""
+        sid = self._session
+        if not sid:
+            # Host forks normally get a distinct child session id, but the
+            # delegate path can pass None. Never coalesce sessions into a
+            # shared "unknown" archive.
+            raise self._core.CheckpointError("no session identity for transcript checkpoint")
+        # API v2 contract: return only after the checkpoint is committed and
+        # raise on any failure - a host with compression.checkpoint_required
+        # armed relies on the raise to keep the uncompressed transcript.
+        # Subagent forks get no sync_turn, so this is their only archive path:
+        # intentionally NOT gated on self._primary.
+        cid = self._core.checkpoint_transcript(
+            self._vault, "hermes", sid, self._project, messages or [],
+            require_checkpoint=require_checkpoint,
+            parent_session_id=self._parent_session)
+        return f"secondbrain checkpoint {cid}"
 
     def _drain(self) -> bool:
         t = self._thread

@@ -4,3 +4,4 @@ description: "Shared markdown second brain: startup context, per-turn recall, st
 hooks:
   - sync_turn
   - on_session_end
+  - on_pre_compress
