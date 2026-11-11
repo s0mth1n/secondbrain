@@ -28,7 +28,45 @@ extraction or inference fills them.
 ## CLI and MCP
 
 `sb assertions --vault VAULT OP --json-input -` accepts one JSON object on stdin.
-Ops: `subject`, `assert`, `retract`, `get`, `validate`.
+Ops: `subject`, `evidence`, `assert`, `retract`, `get`, `validate`.
+
+### Prepare evidence before a reviewed assertion
+
+Existing `memory_read` keeps its original 16hex revision and normalized-newline
+content, which are NOT enough to compute raw CRLF offsets/full digest. Use
+`assertion_evidence` over MCP or `sb assertions evidence --json-input -` with:
+
+```json
+{"source_path":"brain/notes/deployment.md","quote":"Runtime is Rust."}
+```
+
+This reads one exact safe UTF-8 source snapshot and returns ONLY the selected
+quote, raw Unicode offsets, full source hash and canonical supplied path. It
+creates no lock, state directory, assertion or access log. The caller explicitly
+chooses the quote; the tool does not search notes, infer an assertion, select an
+identity or certify support. Empty/whitespace-only or >8000char quote refuses.
+No occurrence refuses; multiple occurrences (including overlaps) refuse unless
+the caller supplies exact nonnegative `start_char`. Explicit offset must match
+exactly. There is no automatic first occurrence. Same curated path/symlink/
+nonregular-file refusal rules as write apply. Full source must be read and
+decoded to hash/locate text; output bound is not a bounded-I/O claim.
+
+Copy that returned evidence object unchanged into the SEPARATE `assertion_put`
+payload, adding explicitly reviewed subject_id/predicate/value or object_id,
+claim_kind and optional scope/validity. Select an exact registered subject ID;
+duplicate labels are not merged. Put rechecks source under the write lock, so a
+source edit between evidence preparation and reviewed write refuses. Re-run
+evidence and review the changed source rather than replacing its hash blindly.
+Do not persist claims merely because evidence preparation succeeded.
+
+Typical MCP sequence: `memory_search`/`memory_read` to inspect curated material,
+`assertion_evidence` for a chosen literal quote, `assertion_subject` only when an
+appropriate exact ID does not exist (otherwise `assertion_get` lists subjects),
+explicit interpretation review, `assertion_put`, then `assertion_get` to inspect
+checked source/uncertainty. Request IDs stay stable for retries. The nested tool
+schemas list required fields, allowed modality and value/object exclusivity.
+This is a protocol workflow, not automatically installed or proven inside a
+specific harness. No existing memory_read contract changed.
 
 Writes take `{"payload": {...}, "request_id": "stable-operation-id", "actor": "reviewer"}`.
 Subject payload: `{"label":"Jordan"}`. Output event `id` is the subject ID.
@@ -78,7 +116,7 @@ offsets between calls. No snapshot pagination guarantee. Scan validates ALL
 records/references before returning a bounded page; output size is not scan cost.
 
 MCP tools mirror these operations: `assertion_subject`, `assertion_put`,
-`assertion_retract`, `assertion_get`, `assertion_validate`. Writes require the
+`assertion_retract`, `assertion_get`, `assertion_validate`, `assertion_evidence`. Writes require the
 same payload/request_id and actor defaults to the existing MCP actor. No tool is
 called by hooks. Validation success means parse/reference checks, not authenticity.
 

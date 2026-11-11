@@ -81,6 +81,33 @@ def source_bytes(vault, path):
         os.close(fd)
 
 
+def evidence(vault, source_path, quote, start_char=None):
+    """Prepare exact selected source evidence, read-only. Never infer a claim.
+
+    Raw UTF-8 character offsets retain CRLF. Repeated quotes need an explicit
+    offset; a failed source read never returns a made-up evidence object.
+    """
+    text(quote, 'quote', MAX_QUOTE)
+    if start_char is not None and (type(start_char) is not int or start_char < 0):
+        raise ValueError('start_char must be a nonnegative integer')
+    vault = store.vault_root(vault)
+    # Unlike get/write, evidence preparation creates no sidecar/lock/directory.
+    # Its one byte snapshot is rechecked by the separate reviewed write.
+    raw = source_bytes(vault, source_path)
+    decoded = raw.decode('utf-8')
+    if start_char is None:
+        first = decoded.find(quote)
+        if first < 0:
+            raise ValueError('exact quote not found in raw source text')
+        if decoded.find(quote, first + 1) >= 0:
+            raise ValueError('quote is ambiguous; provide exact start_char')
+        start_char = first
+    if decoded[start_char:start_char + len(quote)] != quote:
+        raise ValueError('quote does not match explicit start_char')
+    return {'source_path': source_path, 'source_sha256': hashlib.sha256(raw).hexdigest(),
+            'start_char': start_char, 'end_char': start_char + len(quote), 'quote': quote}
+
+
 def normalize_payload(op, payload):
     if not isinstance(payload, dict):
         raise ValueError('payload must be an object')
@@ -324,12 +351,13 @@ def query(vault, subject_id=None, predicate=None, valid_at=None, limit=50, max_b
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--vault')
-    parser.add_argument('operation',choices=['subject','assert','retract','get','validate'])
+    parser.add_argument('operation',choices=['subject','assert','retract','get','validate','evidence'])
     parser.add_argument('--json-input',default='{}',help='JSON object; use stdin with -')
     args=parser.parse_args();import sys
     p=json.loads(sys.stdin.read() if args.json_input=='-' else args.json_input)
     vault=store.vault_root(args.vault)
-    if args.operation=='get':result=query(vault,**p)
+    if args.operation=='evidence':result=evidence(vault,**p)
+    elif args.operation=='get':result=query(vault,**p)
     elif args.operation=='validate':
         with store.write_lock(vault):result={'valid':True,'events':len(load(vault)),'authenticity':'not_verified'}
     else:result=write(vault,args.operation,p.pop('payload'),p.pop('request_id'),p.pop('actor'))
