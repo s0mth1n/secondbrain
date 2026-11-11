@@ -103,6 +103,22 @@ revision log as permission to retry. There is no automatic recovery/erasure.
 
 Automatic recall injects only current/active curated notes, not notes explicitly marked superseded or deprecated. Unrecognised/custom truth states are excluded from automatic/active-only search but remain available through explicit `all`. It labels `STALE` metadata, retains complete source paths, and stays within `recall_max_chars`; this is reference evidence, not a correctness or verification guarantee. Query normalization preserves Unicode words and up to 32 distinct content terms. It is lexical, not a semantic retriever or a proven answerability classifier.
 
+Automatic recall also checks up to the first 12 selected candidates against
+current source text (at most 1 MiB per file). It asks search for an opt-in SHA256
+of the exact indexed text used for the excerpt. Opt-in fingerprint search keeps
+candidate metadata and excerpt content in one SQLite read snapshot so a
+concurrent upsert cannot combine old state with new text. Recall normalizes current source
+newlines the same way, and omits changed, missing, unsafe or unreadable sources.
+This is snapshot consistency, not fact verification. Fresh prose is not inserted
+under an old lexical rank. A normal index refresh can make an edited note
+eligible again; recall does not repair or mutate the index. Omitted candidates
+are not refilled and newly eligible uncached notes may be missed. Oversized or
+index-truncated notes are omitted when the full source cannot match the indexed
+text. File reads are directory-relative no-follow, nonblocking and regular-file
+only, with strict UTF-8. This does not harden explicit search or promise an
+atomic multi-file or hostile-concurrent-writer snapshot. Explicit search output
+is unchanged unless its internal `--source-fingerprint` JSON option is requested.
+
 For historical evidence, use explicit `sb search "<topic>" --status all` or MCP/Hermes search with `status: "all"`; `superseded`/`deprecated` select those states alone. `active` excludes both inactive states. An explicit all-status search prioritizes lexical relevance across history; read the returned truth-state metadata. No dates or state transitions are inferred from the prompt. Details, source review and small-fixture results: [evidence retrieval research](research/2026-11-11-evidence-retrieval.md).
 
 Explicit searches can opt into literal all-term matching: `sb search "Aster owner" --strict`, MCP `memory_search` with `strict: true`, or Hermes `secondbrain_search` with `strict: true`. This disables OR relaxation; every returned note, including graph neighbors, must match every supplied lexical query term. Use short keywords chosen for the task, not full conversational questions. Default search and automatic recall are unchanged. Matching is prefix-based over the existing index (including metadata and links), not entity identity, truth or semantic entailment. No all-term hit means only that the selected literal constraint found nothing. For comparisons whose evidence lives in separate notes, issue separate narrow searches and read each source rather than requiring all subjects in one note.

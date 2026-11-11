@@ -35,9 +35,12 @@ INCLUDE_RELAY=false
 NO_TEMPORAL=true
 NO_LOG=true
 STRICT=false
+# Optional JSON integrity field for automatic recall; default output is unchanged.
+SOURCE_FINGERPRINT=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --source-fingerprint) SOURCE_FINGERPRINT=true; shift ;;
         --strict) STRICT=true; shift ;;
         --limit)  LIMIT="$2"; shift 2 ;;
         --hops)   HOPS="$2"; shift 2 ;;
@@ -71,8 +74,8 @@ esac
     "${SCRIPT_DIR}/build-fts.sh" --rebuild "$VAULT_DIR" >&2
 }
 
-python3 - "$FTS_DB" "$QUERY" "$LIMIT" "$FORMAT" "$TYPE_FILTER" "$TAG_FILTER" "$STATUS_FILTER" "$PLANE_FILTER" "$HOPS" "$INCLUDE_GENERATED" "$INCLUDE_READMES" "$INCLUDE_RAW" "$INCLUDE_DOCS" "$INCLUDE_RELAY" "$NO_TEMPORAL" "$NO_LOG" "$STRICT" <<'PYEOF'
-import sys, sqlite3, json, datetime, time, re
+python3 - "$FTS_DB" "$QUERY" "$LIMIT" "$FORMAT" "$TYPE_FILTER" "$TAG_FILTER" "$STATUS_FILTER" "$PLANE_FILTER" "$HOPS" "$INCLUDE_GENERATED" "$INCLUDE_READMES" "$INCLUDE_RAW" "$INCLUDE_DOCS" "$INCLUDE_RELAY" "$NO_TEMPORAL" "$NO_LOG" "$STRICT" "$SOURCE_FINGERPRINT" <<'PYEOF'
+import sys, sqlite3, json, datetime, time, re, hashlib
 from pathlib import Path
 
 db_path, query, limit, fmt, type_filter, tag_filter, status_filter, plane_filter, hops_str, include_generated, include_readmes, include_raw, include_docs, include_relay, no_temporal, no_log, strict = sys.argv[1:18]
@@ -86,6 +89,7 @@ include_relay = include_relay == "true"
 no_temporal = no_temporal == "true"
 no_log = no_log == "true"
 strict = strict == "true"
+source_fingerprint = sys.argv[18] == "true"
 now_epoch = time.time()
 
 # Experimental opt-in temporal heuristic, NOT bi-temporal fact tracking:
@@ -128,6 +132,11 @@ def fetch_mtimes(conn, paths):
 today = datetime.datetime.utcnow().strftime("%Y-%m-%d")
 conn = sqlite3.connect(db_path)
 conn.row_factory = sqlite3.Row
+if source_fingerprint:
+    # Candidate metadata and excerpt content must belong to one SQLite read
+    # snapshot. Otherwise a concurrent upsert can pair old active state with
+    # new deprecated text, whose hash would match the current source.
+    conn.execute("BEGIN")
 
 # Format query terms safely for FTS5 syntax
 clean_terms = []
@@ -419,6 +428,8 @@ if result_rows:
     prose_query = ' OR '.join(clean_terms)
     for i, row in enumerate(result_rows, 1):
         raw = content_by_path.get(row['path']) or ''
+        if source_fingerprint:
+            row['source_fingerprint'] = hashlib.sha256(raw.encode('utf-8')).hexdigest()
         body = re.sub(r'\A---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|$)',
                       '', raw, count=1, flags=re.DOTALL)
         # Only omit a leading heading that exactly repeats the returned title.

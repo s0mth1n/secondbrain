@@ -502,6 +502,47 @@ def recall_query(prompt, max_terms=32):
     return " ".join(words[:max_terms])
 
 
+RECALL_SOURCE_MAX_CANDIDATES = 12
+RECALL_SOURCE_MAX_BYTES = 1024 * 1024
+
+
+def _recall_source_matches(vault, rel_path, fingerprint):
+    """Compare one bounded current source to the selected indexed text.
+
+    Index text uses universal newlines. A mismatch is omitted, not replaced
+    with fresh prose under an old lexical rank. No index mutation follows.
+    """
+    if not isinstance(fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        return False
+    parts = Path(rel_path).parts
+    if (not parts or os.path.isabs(rel_path) or not rel_path.endswith(".md")
+            or any(p in (".", "..", "sources", "node_modules") or p.startswith(".")
+                   for p in parts)):
+        return False
+    try:
+        dfd = os.open(vault, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for part in parts[:-1]:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=dfd)
+                os.close(dfd)
+                dfd = child
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=dfd)
+            with os.fdopen(fd, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return False
+                data = stream.read(RECALL_SOURCE_MAX_BYTES + 1)
+                if len(data) > RECALL_SOURCE_MAX_BYTES:
+                    return False
+                text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                return hashlib.sha256(text.encode("utf-8")).hexdigest() == fingerprint
+        finally:
+            os.close(dfd)
+    except (OSError, UnicodeError, ValueError):
+        return False
+
+
 def recall(vault, prompt, cfg=None):
     """Curated-notes recall for a prompt. Never reads raw captures."""
     cfg = cfg or load_config(vault)
@@ -512,7 +553,8 @@ def recall(vault, prompt, cfg=None):
         return ""
     try:
         proc = _run(["bash", str(_script_dir / "search-fts.sh"), query, "--format", "json",
-                     "--limit", str(cfg["recall_limit"]), "--status", "active"], vault)
+                     "--limit", str(cfg["recall_limit"]), "--status", "active",
+                     "--source-fingerprint"], vault)
         hits = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else []
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
@@ -523,7 +565,7 @@ def recall(vault, prompt, cfg=None):
     budget = cfg["recall_max_chars"]
     lines = []
     used = len(header)
-    for h in hits if isinstance(hits, list) else []:
+    for h in hits[:RECALL_SOURCE_MAX_CANDIDATES] if isinstance(hits, list) else []:
         if not isinstance(h, dict):
             continue
         # Current automatic-recall policy drops exact-zero BM25 scores.
@@ -539,7 +581,7 @@ def recall(vault, prompt, cfg=None):
         if state not in ("active", "current"):
             continue
         path = h.get("path") or h.get("file") or ""
-        if not path:
+        if not path or not _recall_source_matches(vault, path, h.get("source_fingerprint")):
             continue
         title = str(h.get("title") or "")[:120]
         flags = "state=" + state

@@ -205,6 +205,12 @@ class MemoryEvaluationTests(unittest.TestCase):
                  'truth_state': 'active', 'excerpt': 'detail ' * 500}]
         proc = subprocess.CompletedProcess([], 0, json.dumps(hits), '')
         with tempfile.TemporaryDirectory() as vault, mock.patch.object(h, '_run', return_value=proc):
+            source = Path(vault) / path
+            source.parent.mkdir(parents=True)
+            source.write_text('synthetic budget source')
+            import hashlib
+            hits[0]['source_fingerprint'] = hashlib.sha256(source.read_bytes()).hexdigest()
+            proc.stdout = json.dumps(hits)
             for budget in (0, 10, 160, 400, 1800):
                 with self.subTest(budget=budget):
                     cfg = {**h.DEFAULTS, 'recall_max_chars': budget}
