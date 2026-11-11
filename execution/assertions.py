@@ -81,7 +81,7 @@ def source_bytes(vault, path):
         os.close(fd)
 
 
-def evidence(vault, source_path, quote, start_char=None):
+def evidence(vault, source_path, quote, start_char=None, expected_revision=None):
     """Prepare exact selected source evidence, read-only. Never infer a claim.
 
     Raw UTF-8 character offsets retain CRLF. Repeated quotes need an explicit
@@ -90,10 +90,15 @@ def evidence(vault, source_path, quote, start_char=None):
     text(quote, 'quote', MAX_QUOTE)
     if start_char is not None and (type(start_char) is not int or start_char < 0):
         raise ValueError('start_char must be a nonnegative integer')
+    if expected_revision is not None and (not isinstance(expected_revision, str) or not re.fullmatch('[0-9a-f]{16}', expected_revision)):
+        raise ValueError('expected_revision must be exactly 16 lowercase hex characters from memory_read')
     vault = store.vault_root(vault)
     # Unlike get/write, evidence preparation creates no sidecar/lock/directory.
     # Its one byte snapshot is rechecked by the separate reviewed write.
     raw = source_bytes(vault, source_path)
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_revision is not None and digest[:16] != expected_revision:
+        raise ValueError('source context revision changed since memory_read; reread and review the full context before preparing evidence')
     decoded = raw.decode('utf-8')
     if start_char is None:
         first = decoded.find(quote)
@@ -104,7 +109,7 @@ def evidence(vault, source_path, quote, start_char=None):
         start_char = first
     if decoded[start_char:start_char + len(quote)] != quote:
         raise ValueError('quote does not match explicit start_char')
-    return {'source_path': source_path, 'source_sha256': hashlib.sha256(raw).hexdigest(),
+    return {'source_path': source_path, 'source_sha256': digest,
             'start_char': start_char, 'end_char': start_char + len(quote), 'quote': quote}
 
 

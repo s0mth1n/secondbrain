@@ -51,6 +51,18 @@ exactly. There is no automatic first occurrence. Same curated path/symlink/
 nonregular-file refusal rules as write apply. Full source must be read and
 decoded to hash/locate text; output bound is not a bounded-I/O claim.
 
+When interpreting content from `memory_read`, pass its exact `revision` as
+optional `expected_revision` to evidence (CLI JSON or MCP): exactly 16 lowercase
+hex characters, not a full SHA256, Git hash, number or empty string. Evidence
+compares it to the raw snapshot hash prefix before locating a quote. A source
+context change refuses even when the selected quote itself is unchanged, for
+example when the speaker above it changed. Reread and reinterpret the full
+context rather than merely replacing the expected revision. A hash prefix is
+the existing read-revision contract, not proof of identity or semantic support.
+Omitting the parameter preserves existing evidence behavior; it does not bind
+to any earlier read. The returned five-field evidence object is unchanged and
+does not include expected_revision. Put still checks its full source hash.
+
 Copy that returned evidence object unchanged into the SEPARATE `assertion_put`
 payload, adding explicitly reviewed subject_id/predicate/value or object_id,
 claim_kind and optional scope/validity. Select an exact registered subject ID;
@@ -60,7 +72,7 @@ evidence and review the changed source rather than replacing its hash blindly.
 Do not persist claims merely because evidence preparation succeeded.
 
 Typical MCP sequence: `memory_search`/`memory_read` to inspect curated material,
-`assertion_evidence` for a chosen literal quote, `assertion_subject` only when an
+`assertion_evidence` for a chosen literal quote with the read revision, `assertion_subject` only when an
 appropriate exact ID does not exist (otherwise `assertion_get` lists subjects),
 explicit interpretation review, `assertion_put`, then `assertion_get` to inspect
 checked source/uncertainty. Request IDs stay stable for retries. The nested tool

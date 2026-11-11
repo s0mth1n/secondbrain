@@ -164,6 +164,8 @@ for _name, _op in _ASSERTION_OPS.items():
     elif _op == "evidence":
         _props = {"source_path": {"type": "string", "description": "Exact curated brain Markdown path"},
                   "quote": {"type": "string", "minLength": 1, "maxLength": 8000},
+                  "expected_revision": {"type": "string", "pattern": "^[0-9a-f]{16}$",
+                                        "description": "Optional revision from memory_read; refuses context drift even if quote unchanged"},
                   "start_char": {"type": "integer", "minimum": 0,
                                  "description": "Optional exact raw Unicode char offset, required for repeated quote"}}
         _required = ["source_path", "quote"]
@@ -189,7 +191,7 @@ for _name, _op in _ASSERTION_OPS.items():
             "oneOf": [{"required": ["value"], "not": {"required": ["object_id"]}},
                       {"required": ["object_id"], "not": {"required": ["value"]}}], "additionalProperties": False}
     TOOLS.append({"name": _name,
-        "description": "Explicit reviewed assertion " + _op + ". Evidence operation is read-only: selects caller quote, returns exact hash/offset object, never saves or infers claim; ambiguous quotes require offset. Use evidence before a separate reviewed put. Source quote matching is not truth, identity or entailment. No automatic recall. Put payload requires exact subject_id, predicate, value XOR object_id, source_path, source_sha256, quote/start_char/end_char and claim_kind; optional scope/observed_at/valid_from/valid_to/revalidates. Subject payload: label. Retract: assertion_id/reason. Use exact IDs returned by subject registration. Quotes become canonical private backup/Git content.",
+        "description": "Explicit reviewed assertion " + _op + ". Evidence operation is read-only: selects caller quote, returns exact hash/offset object, never saves or infers claim; ambiguous quotes require offset. Use evidence before a separate reviewed put. Supply expected_revision from memory_read to refuse changed context even when quote still matches. Source quote matching is not truth, identity or entailment. No automatic recall. Put payload requires exact subject_id, predicate, value XOR object_id, source_path, source_sha256, quote/start_char/end_char and claim_kind; optional scope/observed_at/valid_from/valid_to/revalidates. Subject payload: label. Retract: assertion_id/reason. Use exact IDs returned by subject registration. Quotes become canonical private backup/Git content.",
         "inputSchema": {"type": "object", "properties": _props, "required": _required, "additionalProperties": False}})
 
 

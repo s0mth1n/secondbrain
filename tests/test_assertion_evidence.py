@@ -17,6 +17,27 @@ class EvidenceTests(unittest.TestCase):
   self.assertEqual(e['source_sha256'],hashlib.sha256(self.raw).hexdigest())
   self.assertEqual(self.raw.decode()[e['start_char']:e['end_char']],e['quote'])
   self.assertEqual(before,self.snapshot());self.assertFalse((self.v/'.secondbrain').exists());self.assertFalse((self.v/'.assertions').exists())
+ def test_read_revision_guard_refuses_context_change_even_same_quote(self):
+  import store
+  self.source.write_bytes('Speaker: Jordan A\r\nStatus: deployed\r\n'.encode())
+  read=store.read_note(str(self.v),'brain/notes/source.md')
+  before=self.snapshot()
+  e=a.evidence(self.v,'brain/notes/source.md','Status: deployed',expected_revision=read['revision'])
+  self.assertEqual(e['source_sha256'][:16],read['revision']);self.assertEqual(len(e),5);self.assertEqual(before,self.snapshot())
+  self.source.write_bytes('Speaker: Jordan B\r\nStatus: deployed\r\n'.encode())
+  before=self.snapshot()
+  with self.assertRaisesRegex(ValueError,'context revision changed'):
+   a.evidence(self.v,'brain/notes/source.md','Status: deployed',expected_revision=read['revision'])
+  self.assertEqual(before,self.snapshot())
+  self.assertEqual(a.evidence(self.v,'brain/notes/source.md','Status: deployed')['quote'],'Status: deployed')
+  newer=store.read_note(str(self.v),'brain/notes/source.md')
+  self.assertEqual(a.evidence(self.v,'brain/notes/source.md','Status: deployed',expected_revision=newer['revision'])['source_sha256'][:16],newer['revision'])
+ def test_expected_revision_exact_format(self):
+  before=self.snapshot()
+  for revision in ('',True,1,1.0,[],{},'A'*16,'a'*15,'a'*17,'a'*64,'g'*16,'a'*16+'\n'):
+   with self.subTest(revision=revision),self.assertRaisesRegex(ValueError,'exactly 16 lowercase'):
+    a.evidence(self.v,'brain/notes/source.md','Runtime',expected_revision=revision)
+  self.assertEqual(before,self.snapshot())
  def test_ambiguous_overlap_and_explicit_offset(self):
   self.source.write_text('ababa')
   with self.assertRaisesRegex(ValueError,'ambiguous'):a.evidence(self.v,'brain/notes/source.md','aba')
@@ -55,7 +76,13 @@ class EvidenceTests(unittest.TestCase):
    tools={t['name']:t for t in request('tools/list',{})['tools']}
    payload=tools['assertion_put']['inputSchema']['properties']['payload']
    self.assertIn('source_sha256',payload['required']);self.assertEqual(len(payload['oneOf']),2)
-   before=self.snapshot();e=call('assertion_evidence',{'source_path':'brain/notes/source.md','quote':'Runtime is Rust.'});self.assertEqual(before,self.snapshot())
+   self.assertEqual(tools['assertion_evidence']['inputSchema']['properties']['expected_revision']['pattern'],'^[0-9a-f]{16}$')
+   read=call('memory_read',{'path':'brain/notes/source.md'})
+   before=self.snapshot();e=call('assertion_evidence',{'source_path':'brain/notes/source.md','quote':'Runtime is Rust.','expected_revision':read['revision']});self.assertEqual(before,self.snapshot())
+   self.source.write_bytes(self.raw+b'context changed')
+   refused=request('tools/call',{'name':'assertion_evidence','arguments':{'source_path':'brain/notes/source.md','quote':'Runtime is Rust.','expected_revision':read['revision']}})
+   self.assertTrue(refused['isError']);self.assertIn('context revision changed',refused['content'][0]['text'])
+   self.source.write_bytes(self.raw)
    sid=call('assertion_subject',{'payload':{'label':'Worker'},'request_id':'stdio-sub','actor':'explicit-review'})['event']['id']
    result=call('assertion_put',{'payload':{**e,'subject_id':sid,'predicate':'runtime','value':'Rust','claim_kind':'reported_claim'},'request_id':'stdio-put','actor':'explicit-review'})
    q=call('assertion_get',{'subject_id':sid});self.assertEqual(q['records'][0]['id'],result['event']['id']);self.assertEqual(q['records'][0]['source_integrity'],'match')
@@ -63,6 +90,6 @@ class EvidenceTests(unittest.TestCase):
    proc.terminate();proc.wait(timeout=5)
    for stream in (proc.stdin,proc.stdout,proc.stderr):stream.close()
  def test_cli_evidence_works_without_sidecar(self):
-  proc=subprocess.run([str(EXEC/'sb'),'assertions','--vault',str(self.v),'evidence','--json-input','-'],input=json.dumps({'source_path':'brain/notes/source.md','quote':'Runtime is Rust.'}),text=True,capture_output=True)
+  proc=subprocess.run([str(EXEC/'sb'),'assertions','--vault',str(self.v),'evidence','--json-input','-'],input=json.dumps({'source_path':'brain/notes/source.md','quote':'Runtime is Rust.','expected_revision':hashlib.sha256(self.raw).hexdigest()[:16]}),text=True,capture_output=True)
   self.assertEqual(proc.returncode,0,proc.stderr);self.assertEqual(json.loads(proc.stdout)['quote'],'Runtime is Rust.');self.assertFalse((self.v/'.secondbrain').exists())
 if __name__=='__main__':unittest.main()
