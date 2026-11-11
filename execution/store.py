@@ -387,7 +387,7 @@ def revision_history(vault: str, rel_path: str = None, limit: int = 20) -> list:
     vault = vault_root(vault)
     if not os.path.isfile(db_path(vault)):
         return []
-    conn = sqlite3.connect(f"file:{db_path(vault)}?mode=ro", uri=True)
+    conn = sqlite3.connect(Path(db_path(vault)).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         ensure_readonly = "SELECT name FROM sqlite_master WHERE name='revisions'"
         if not conn.execute(ensure_readonly).fetchone():

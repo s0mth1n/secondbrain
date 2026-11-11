@@ -105,7 +105,7 @@ def find_duplicates(title: str, body: str = "", limit: int = 5,
                 vault, normalize_title(title), exclude_path)
         return result
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         norm = normalize_title(title)
         try:
