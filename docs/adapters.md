@@ -12,14 +12,16 @@ Tools exposed: `memory_search`, `memory_read`, `memory_capture`,
 
 Writes are safe under concurrent harnesses: every supported writer -
 the MCP tools and `sb capture`/`sb update` (`execution/store.py`), and the
-legacy `sb note` / `sb learn` (`new-note.sh`) and `sb distill`
-(`write_concept.sh`) paths - takes the same per-vault lock file
+legacy `sb note` / `sb learn` (`new-note.sh`) and direct
+`write_concept.sh` paths - takes the same per-vault lock file
 (`.secondbrain/write.lock`), so writers serialize instead of interleaving.
 Updates are revision-checked (a stale revision returns a conflict with the
 current revision instead of overwriting another harness's write), every
 write records actor/source in a provenance log, and captures are refused
 when a note with the same title or wiki_key already exists unless you pass
 force. The new write path never commits to git; committing is your call.
+`sb distill` is now a read-only source preview, not a write path. Its old
+write/auto-commit behavior was removed; see [distillation.md](distillation.md).
 
 LIMITS OF THE SAFETY CLAIM, read these:
 - The lock coordinates processes on ONE machine only (it is a local file

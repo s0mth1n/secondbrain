@@ -141,7 +141,7 @@ hermes mcp add secondbrain --command "~/secondbrain/execution/sb mcp"  # Hermes 
 # Antigravity: add an MCP server entry pointing at ~/secondbrain/execution/sb mcp
 ```
 
-Tools exposed: `memory_search`, `memory_read`, `memory_capture`, `memory_update`, `memory_context`. Concurrent writers (MCP tools and the legacy `sb note`/`sb learn`/`sb distill` paths alike) are serialized with a per-machine lock, updates are revision-checked (a stale write conflicts instead of overwriting another harness), every write records actor/source in a provenance log, and captures are checked for duplicate titles/wiki_keys. The lock coordinates one machine only; git sync across machines has no automatic conflict safety. Setup per harness, limits and test status: [docs/adapters.md](docs/adapters.md).
+Tools exposed: `memory_search`, `memory_read`, `memory_capture`, `memory_update`, `memory_context`. Concurrent writers (MCP tools and the legacy `sb note`/`sb learn` and direct `write_concept.sh` paths alike) are serialized with a per-machine lock, updates are revision-checked (a stale write conflicts instead of overwriting another harness), every write records actor/source in a provenance log, and captures are checked for duplicate titles/wiki_keys. The lock coordinates one machine only; git sync across machines has no automatic conflict safety. Setup per harness, limits and test status: [docs/adapters.md](docs/adapters.md).
 
 ### Manual instructions (fallback for harnesses without MCP)
 Add the following instruction to your agent's system prompt or global rules (`AGENTS.md` / `.cursorrules` / `GEMINI.md`):
@@ -190,3 +190,5 @@ tags:
 Contributions are welcome! Please run `sb validate` before opening a pull request to ensure all wikilinks, schemas, and tests pass.
 
 Distributed under the **MIT License**. See [LICENSE](LICENSE) for details.
+
+`sb distill <file>` now previews an unreviewed exact source excerpt only. It does not extract facts, write an active note or auto-commit. See [distillation migration](docs/distillation.md).

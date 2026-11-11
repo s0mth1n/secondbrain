@@ -204,7 +204,7 @@ case "${1:-help}" in
         echo "  sb edge <note> <predicate> <target> [source_id]         (Add typed graph edge)"
         echo "  sb note <decision|lesson|note|idea|reference> <slug>    (Create OKF v0.2 note)"
         echo "  sb learn <decision|lesson|note> <slug> \"<content>\"       (Zero-ceremony fast capture)"
-        echo "  sb distill <file> [--category ...] [--title ...]        (Distill raw notes/logs to OKF v0.2)"
+        echo "  sb distill <file> [--category ...] [--title ...]        (Read-only source preview; no write/commit)"
         echo "  sb mcp                                                  (MCP stdio server for Antigravity/Codex/Hermes/...)"
         echo "  sb capture <type> <slug> [--body ...] [--force]         (Safe capture: dedup + lock + provenance)"
         echo "  sb update <path> --expected-revision H [--append ...]   (CAS update, safe across harnesses)"
