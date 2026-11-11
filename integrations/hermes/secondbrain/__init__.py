@@ -75,6 +75,7 @@ class SecondBrainProvider(MemoryProvider):
         self._vault = ""
         self._core = None
         self._store = None
+        self._assertion_tools = None
         self._session = ""
         self._project = "secondbrain"
         self._primary = True
@@ -102,6 +103,12 @@ class SecondBrainProvider(MemoryProvider):
         self._cwd = cwd
         if self._vault:
             self._core, self._store = _load_core(self._vault)
+            # Load the shared, host-neutral contract, never import mcp_server
+            # (whose global VAULT/default actor belong to a different host).
+            path = Path(self._vault) / "execution" / "assertion_tools.py"
+            spec = importlib.util.spec_from_file_location("secondbrain_assertion_tools", path)
+            self._assertion_tools = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self._assertion_tools)
             self._project = self._core.project_name(cwd) if cwd else "secondbrain"
 
     def _hooks_enabled(self) -> bool:
@@ -119,7 +126,12 @@ class SecondBrainProvider(MemoryProvider):
                     self._vault, getattr(self, "_cwd", ""), agent="hermes")
             except Exception:  # fail open
                 self._start_ctx = ""
-        return self._start_ctx
+        skill = Path(__file__).resolve().parent / "skills" / "secondbrain-memory" / "SKILL.md"
+        return self._start_ctx + (
+            "\nFor an explicit user request to propose memories from a selected curated note, "
+            "read the bundled reviewed-proposal workflow at " + str(skill) +
+            ". Propose and evidence-check only; ask for separate exact user approval before any assertion put. "
+            "This is a conversational requirement, not a server-enforced approval token.\n")
 
     # -- recall -------------------------------------------------------------
     def prefetch(self, query: str, *, session_id: str = "") -> str:
@@ -231,7 +243,7 @@ class SecondBrainProvider(MemoryProvider):
     def get_tool_schemas(self) -> list:
         if not self._hooks_enabled():
             return []
-        return [
+        schemas = [
             {"name": "secondbrain_search",
              "description": "Search curated notes; status=active selects current notes, "
                             "status=all includes history with truth-state metadata.",
@@ -253,6 +265,10 @@ class SecondBrainProvider(MemoryProvider):
                  "slug": {"type": "string"}, "title": {"type": "string"},
                  "body": {"type": "string"}}, "required": ["type", "slug", "body"]}},
         ]
+        for tool in self._assertion_tools.tool_schemas(prefix="secondbrain_"):
+            schemas.append({"name": tool["name"], "description": tool["description"],
+                            "parameters": tool["inputSchema"]})
+        return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         if not self._core:
@@ -260,6 +276,14 @@ class SecondBrainProvider(MemoryProvider):
         if not self._hooks_enabled():
             return json.dumps({"error": "secondbrain hooks disabled"})
         try:
+            if tool_name.startswith("secondbrain_assertion_"):
+                name = tool_name[len("secondbrain_"):]
+                if name not in self._assertion_tools.ASSERTION_OPS:
+                    return json.dumps({"error": f"unknown tool {tool_name}"})
+                try:
+                    return json.dumps(self._assertion_tools.call(self._vault, name, args, "hermes"))
+                except self._assertion_tools.DOMAIN_ERRORS as exc:
+                    return json.dumps({"error": str(exc)})
             if tool_name == "secondbrain_search":
                 import subprocess
                 status = args.get("status", "all")

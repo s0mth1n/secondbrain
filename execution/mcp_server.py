@@ -147,53 +147,9 @@ TOOLS = [
     },
 ]
 
-# Explicit reviewed assertion operations only. No automatic recall/extraction.
-_ASSERTION_OPS = {
-    "assertion_subject": "subject", "assertion_put": "assert",
-    "assertion_retract": "retract", "assertion_get": "get", "assertion_validate": "validate",
-    "assertion_evidence": "evidence",
-}
-for _name, _op in _ASSERTION_OPS.items():
-    _props = {"payload": {"type": "object"}, "request_id": {"type": "string"}, "actor": {"type": "string"}}
-    _required = ["payload", "request_id"]
-    if _op == "get":
-        _props = {"subject_id": {"type": "string"}, "predicate": {"type": "string"},
-                  "valid_at": {"type": "string"}, "limit": {"type": "integer"},
-                  "max_bytes": {"type": "integer"}, "offset": {"type": "integer"}}
-        _required = []
-    elif _op == "evidence":
-        _props = {"source_path": {"type": "string", "description": "Exact curated brain Markdown path"},
-                  "quote": {"type": "string", "minLength": 1, "maxLength": 8000},
-                  "expected_revision": {"type": ["string", "null"], "pattern": "^[0-9a-f]{16}$",
-                                        "description": "Optional revision from memory_read; refuses context drift even if quote unchanged"},
-                  "start_char": {"type": "integer", "minimum": 0,
-                                 "description": "Optional exact raw Unicode char offset, required for repeated quote"}}
-        _required = ["source_path", "quote"]
-    elif _op == "validate":
-        _props = {}; _required = []
-    if _op == "subject":
-        _props["payload"] = {"type": "object", "properties": {"label": {"type": "string"}},
-                             "required": ["label"], "additionalProperties": False}
-    elif _op == "retract":
-        _props["payload"] = {"type": "object", "properties": {"assertion_id": {"type": "string"}, "reason": {"type": "string"}},
-                             "required": ["assertion_id", "reason"], "additionalProperties": False}
-    elif _op == "assert":
-        _props["payload"] = {"type": "object", "properties": {
-            "subject_id": {"type": "string"}, "predicate": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"},
-            "value": {"type": ["string", "boolean", "integer", "number"]}, "object_id": {"type": "string"},
-            "source_path": {"type": "string"}, "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
-            "quote": {"type": "string", "minLength": 1, "maxLength": 8000},
-            "start_char": {"type": "integer", "minimum": 0}, "end_char": {"type": "integer", "minimum": 1},
-            "claim_kind": {"type": "string", "enum": ["observation", "reported_claim", "plan"]},
-            "scope": {"type": "string"}, "revalidates": {"type": "string"},
-            "observed_at": {"type": ["string", "null"]}, "valid_from": {"type": ["string", "null"]}, "valid_to": {"type": ["string", "null"]}},
-            "required": ["subject_id", "predicate", "source_path", "source_sha256", "quote", "start_char", "end_char", "claim_kind"],
-            "oneOf": [{"required": ["value"], "not": {"required": ["object_id"]}},
-                      {"required": ["object_id"], "not": {"required": ["value"]}}], "additionalProperties": False}
-    TOOLS.append({"name": _name,
-        "description": "Explicit reviewed assertion " + _op + ". Evidence operation is read-only: selects caller quote, returns exact hash/offset object, never saves or infers claim; ambiguous quotes require offset. Use evidence before a separate reviewed put. Supply expected_revision from memory_read to refuse changed context even when quote still matches. Source quote matching is not truth, identity or entailment. No automatic recall. Put payload requires exact subject_id, predicate, value XOR object_id, source_path, source_sha256, quote/start_char/end_char and claim_kind; optional scope/observed_at/valid_from/valid_to/revalidates. Subject payload: label. Retract: assertion_id/reason. Use exact IDs returned by subject registration. Quotes become canonical private backup/Git content.",
-        "inputSchema": {"type": "object", "properties": _props, "required": _required, "additionalProperties": False}})
-
+# Shared assertion schemas/dispatch have no host-global vault binding.
+import assertion_tools
+TOOLS.extend(assertion_tools.tool_schemas())
 
 _TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -225,20 +181,10 @@ def call_tool(name, arguments):
     args = arguments or {}
     actor = args.get("actor") or DEFAULT_ACTOR
 
-    if name in _ASSERTION_OPS:
-        import assertions
-        operation = _ASSERTION_OPS[name]
+    if name in assertion_tools.ASSERTION_OPS:
         try:
-            if operation == "evidence":
-                return _tool_text(assertions.evidence(VAULT, **args))
-            if operation == "get":
-                return _tool_text(assertions.query(VAULT, **args))
-            if operation == "validate":
-                with store.write_lock(VAULT):
-                    result = {"valid": True, "events": len(assertions.load(VAULT)), "authenticity": "not_verified"}
-                return _tool_text(result)
-            return _tool_text(assertions.write(VAULT, operation, args["payload"], args["request_id"], actor))
-        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+            return _tool_text(assertion_tools.call(VAULT, name, args, DEFAULT_ACTOR))
+        except assertion_tools.DOMAIN_ERRORS as exc:
             return _tool_text({"error": str(exc)}, True)
 
     if name == "memory_search":

@@ -206,3 +206,16 @@ NOT verified: behavior inside an installed Codex, Antigravity or Hermes client, 
 - `execution/agy-proxy.py` predates this work and is not part of the integration or any install step.
 
 Checkpoint file handling currently requires POSIX `fcntl`, `O_NOFOLLOW` and directory file descriptors; it is not a Windows-support claim. The archive is opt-in and no host gate is enabled by this integration.
+
+
+### Explicit reviewed proposals in Hermes v0.2.0
+
+The native provider now shares the CLI/MCP assertion operations under
+`secondbrain_assertion_*`, not just ordinary search/read/remember. Its rendered
+package contains the same `secondbrain-memory` skill used by the Antigravity
+bundle, with an explicit selected-note proposal trigger and separate exact
+user review before put. Rendering does not update an already copied plugin or
+prove that Hermes loaded the skill. No installation/config change is performed
+by this source update. See [assertions.md](assertions.md) and the provider README
+for error/gate/actor and review limits. Synthetic adapter tests exercise the
+route, not installed-host E2E or automatic extraction quality.

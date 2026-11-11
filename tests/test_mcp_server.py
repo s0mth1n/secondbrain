@@ -27,7 +27,7 @@ class McpServerMixin:
         self.execution = self.vault / "execution"
         self.execution.mkdir()
         for name in ("indexer.py", "search-fts.sh", "dedup.py", "store.py",
-                     "mcp_server.py", "context.py"):
+                     "mcp_server.py", "context.py", "assertion_tools.py", "assertions.py"):
             shutil.copy2(EXECUTION_DIR / name, self.execution / name)
         (self.vault / "brain" / "lessons").mkdir(parents=True)
         (self.vault / "INDEX.md").write_text("# Index\n")

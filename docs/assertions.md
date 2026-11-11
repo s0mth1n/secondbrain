@@ -213,3 +213,31 @@ Design precedents inspected, no external code copied:
   https://www.mediawiki.org/wiki/Wikibase/DataModel
 
 These precedents do not prove our implementation's quality or unique capability.
+
+
+## Native Hermes provider and reviewed proposals
+
+Plugin v0.2.0 exposes all six assertion operations as
+`secondbrain_assertion_subject`, `secondbrain_assertion_put`,
+`secondbrain_assertion_retract`, `secondbrain_assertion_get`,
+`secondbrain_assertion_validate`, `secondbrain_assertion_evidence`. Their
+parameters share the authoritative MCP schema and explicit-vault dispatcher in
+`execution/assertion_tools.py`; no second store or model service is added.
+Native errors follow the provider's JSON `error` contract, while MCP wraps the
+same domain failures with `isError`. Native default actor is `hermes`, MCP's is
+its configured `SB_ACTOR`; explicit actors have the same semantics. All native
+operations retain the provider's global hooks-disable gate. Existing MCP tools
+remain explicit operations independent of that hooks switch.
+
+The bundled shared skill describes an explicit selected-curated-note proposal
+and review workflow, using existing host-model reasoning. It does not extract
+in the server, certify model compliance or invoke unattended learning. Exact
+user approval before put is a conversational workflow rule, not a server-issued
+approval token. Users with direct tool access remain able to write directly.
+Same-name subjects have labels only; identity needs grounded selection, not an
+invented description. Partial/concurrent inventory and changed-source claims
+must not be treated as exhaustive truth. Single-line quotes on CRLF are useful
+only when enough context survives; otherwise abstain rather than omit needed
+support. No raw-read change is included. The native rendered package contains
+the skill and references it in primary startup context, but actual skill
+loading/model behavior inside an installed Hermes has not been verified.

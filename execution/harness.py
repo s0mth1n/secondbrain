@@ -1365,6 +1365,10 @@ def _render_hermes(out, vault):
     for f in ("__init__.py", "plugin.yaml", "README.md"):
         shutil.copy(src / f, out / f)
     (out / "vault_path.txt").write_text(vault + "\n")
+    skill_src = _script_dir.parent / "integrations" / "skills" / "secondbrain-memory" / "SKILL.md"
+    skill_out = out / "skills" / "secondbrain-memory"
+    skill_out.mkdir(parents=True, exist_ok=True)
+    shutil.copy(skill_src, skill_out / "SKILL.md")
 
 
 def _marker_in(path, needle="secondbrain"):
