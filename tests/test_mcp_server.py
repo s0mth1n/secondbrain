@@ -196,6 +196,12 @@ class ToolRoundTripTests(McpServerMixin, unittest.TestCase):
         self.assertEqual(payload["current_revision"], rev1)
         self.assertNotIn("stale write", (self.vault / path).read_text())
 
+        # Empty revision must be rejected, never treated as "skip the check".
+        payload, is_error = self.call_tool("memory_update", {
+            "path": path, "expected_revision": "", "append": "bypass attempt"})
+        self.assertTrue(is_error)
+        self.assertNotIn("bypass attempt", (self.vault / path).read_text())
+
         # Correct revision: succeeds and advances the revision.
         payload, is_error = self.call_tool("memory_update", {
             "path": path, "expected_revision": rev1,

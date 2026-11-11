@@ -360,7 +360,10 @@ def update_note(vault: str, rel_path: str, expected_revision: str,
         if not os.path.isfile(dest):
             raise FileNotFoundError(f"no such note: {rel_path}")
         current = note_revision(dest)
-        if expected_revision and expected_revision != current:
+        if not expected_revision:
+            raise ValueError("expected_revision is required (use `sb rev <path>`); "
+                             "an empty value would bypass the compare-and-swap check")
+        if expected_revision != current:
             raise WriteConflict(rel_path, current)
         old_text = Path(dest).read_text(encoding="utf-8")
         if append is not None:

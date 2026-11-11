@@ -220,6 +220,30 @@ class BoundaryTests(VaultCase):
         self.assertNotIn("ghp_", rec)
         self.assertNotIn("Zq9Zq9", rec)
 
+    def test_prompt_state_never_holds_raw_prompt_or_secrets(self):
+        early = "ghp_" + "Ab3" * 10
+        late = "sk-" + "Qw7" * 12
+        prompt = f"deploy with {early} please " + ("filler text " * 700) + f" and {late} end"
+        self.assertGreater(len(prompt), 8000)
+        self.hook("codex", {"hook_event_name": "UserPromptSubmit", "session_id": "p1",
+                            "prompt": prompt})
+        self.hook("codex", {"hook_event_name": "Stop", "session_id": "p1",
+                            "last_assistant_message": "ok"})
+        seen = 0
+        for root, _dirs, files in os.walk(self.vault / ".secondbrain"):
+            for name in files:
+                seen += 1
+                blob = (Path(root) / name).read_text(errors="replace")
+                self.assertNotIn(early, blob, name)
+                self.assertNotIn(late, blob, name)
+                self.assertNotIn("Ab3Ab3Ab3", blob, name)
+        self.assertGreater(seen, 0)
+        for f in self.vault.rglob("*.json*"):
+            if f.is_file():
+                self.assertNotIn(early, f.read_text(errors="replace"))
+        state = json.loads(next((self.vault / ".secondbrain" / "hook-state").glob("p1*.json")).read_text())
+        self.assertLessEqual(len(state.get("last_prompt", "")), self.h.STATE_PROMPT_MAX)
+
     def test_huge_input_is_bounded(self):
         self.stop("b2", "lorem ipsum " * 200_000)
         rec = self.captures()[0]

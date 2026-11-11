@@ -267,6 +267,9 @@ def _state_path(vault, session_id):
     return os.path.join(state_dir(vault), "hook-state", f"{sid}.json")
 
 
+STATE_PROMPT_MAX = 2000
+
+
 def _load_state(vault, session_id):
     try:
         with open(_state_path(vault, session_id), encoding="utf-8") as f:
@@ -534,7 +537,10 @@ def handle(env, vault=None):
         st = _load_state(vault, sid)
         h = hashlib.sha256(prompt.encode()).hexdigest()[:16]
         if prompt and st.get("last_prompt_hash") != h:   # once per distinct prompt
-            st.update({"last_prompt": prompt, "last_prompt_hash": h, "turn_assistant": ""})
+            # Never persist raw prompt text: state keeps only a bounded, redacted
+            # fallback (used if the turn-end payload lacks the prompt).
+            safe = _clip(redact(_safe_head(prompt, STATE_PROMPT_MAX)), STATE_PROMPT_MAX)
+            st.update({"last_prompt": safe, "last_prompt_hash": h, "turn_assistant": ""})
             _save_state(vault, sid, st)
             result["context"] = recall(vault, prompt, cfg)
     elif ev == "turn_end":

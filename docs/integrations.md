@@ -90,3 +90,11 @@ NOT verified: behavior inside an installed Codex, Antigravity or Hermes client, 
 - Hooks improve recall; they do not guarantee the model uses what was injected.
 - The Stop hook in Antigravity cannot capture the assistant reply.
 - Locking is single machine, as before.
+
+## Legacy behavior this integration does not change
+
+- `install.sh` still installs a git pre-commit hook and can overwrite an existing one. The harness bridge never touches git hooks.
+- The older inbox flow can auto-commit raw notes. Harness captures never commit: they stay as local, unreviewed files under `.secondbrain/` until an explicit `sb captures promote`.
+- Per-session hook state keeps only a hash and a bounded, redacted copy of the last prompt (never the raw prompt).
+- `update` now rejects an empty `expected_revision` (CLI, MCP and API) instead of skipping the revision check.
+- `execution/agy-proxy.py` predates this work and is not part of the integration or any install step.

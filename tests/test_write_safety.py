@@ -257,3 +257,17 @@ class ProvenanceLogTests(TempVaultMixin, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptyRevisionTests(unittest.TestCase):
+    def test_empty_or_missing_expected_revision_is_rejected_not_a_cas_bypass(self):
+        import tempfile, store
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "brain", "lessons"))
+            out = store.create_note(d, "lesson", "cas-empty", "Cas empty", "body", [], False, "t", "test")
+            path = out["path"]
+            before = open(os.path.join(d, path), encoding="utf-8").read()
+            for bad in ("", None):
+                with self.assertRaises(ValueError):
+                    store.update_note(d, path, bad, append="sneaky")
+            self.assertEqual(open(os.path.join(d, path), encoding="utf-8").read(), before)
