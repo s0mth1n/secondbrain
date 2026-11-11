@@ -412,7 +412,11 @@ def revision_history(vault: str, rel_path: str = None, limit: int = 20) -> list:
 
 
 def read_note(vault: str, path_or_key: str) -> dict:
-    """Read a note by vault-relative path, title, slug or wiki_key."""
+    """Read an exact vault-relative path or one unambiguous title/slug/wiki_key.
+
+    Alias collisions fail closed with matching paths instead of selecting the
+    first filesystem entry. An existing explicit path always wins.
+    """
     vault = vault_root(vault)
     rel = path_or_key.strip()
     candidate = rel if rel.endswith(".md") and os.path.isfile(
@@ -420,6 +424,7 @@ def read_note(vault: str, path_or_key: str) -> dict:
     if candidate is None:
         # Scan frontmatter/stems directly: no index dependency for reads.
         wanted = rel.lower()
+        matches = set()
         for root, dirs, files in os.walk(vault):
             dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.venv']
             for existing in files:
@@ -429,24 +434,31 @@ def read_note(vault: str, path_or_key: str) -> dict:
                 stripped = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
                 path = os.path.join(root, existing)
                 if wanted in (stem, stripped):
-                    candidate = os.path.relpath(path, vault)
-                    break
+                    matches.add(os.path.relpath(path, vault))
+                    continue
                 try:
                     with open(path, 'r', encoding='utf-8', errors='ignore') as fp:
                         head = fp.read(2048)
                 except OSError:
                     continue
+                # Only a complete opening metadata block supplies aliases.
+                # Body examples and clipped/unclosed headers are not identity.
+                metadata = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)",
+                                    head, re.DOTALL)
+                if metadata is None:
+                    continue
                 for field in ("wiki_key", "title"):
                     m = re.search(
-                        rf'^{field}:\s*["\']?([^"\'\n]+)["\']?', head,
+                        rf'^{field}:\s*["\']?([^"\'\n]+)["\']?', metadata.group(1),
                         re.MULTILINE)
                     if m and m.group(1).strip().strip('"').lower() == wanted:
-                        candidate = os.path.relpath(path, vault)
+                        matches.add(os.path.relpath(path, vault))
                         break
-                if candidate:
-                    break
-            if candidate:
-                break
+        if len(matches) > 1:
+            raise ValueError(
+                f"ambiguous note for {path_or_key!r}: " + ", ".join(sorted(matches))
+                + "; use an exact vault-relative path")
+        candidate = next(iter(matches), None)
     if candidate is None:
         raise FileNotFoundError(f"no note found for: {path_or_key!r}")
     abs_path = _resolve_inside(vault, candidate)

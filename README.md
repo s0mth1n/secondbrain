@@ -192,3 +192,16 @@ Contributions are welcome! Please run `sb validate` before opening a pull reques
 Distributed under the **MIT License**. See [LICENSE](LICENSE) for details.
 
 `sb distill <file>` now previews an unreviewed exact source excerpt only. It does not extract facts, write an active note or auto-commit. See [distillation migration](docs/distillation.md).
+
+### Ambiguous note names
+
+`memory_read` / native `secondbrain_read` accepts an exact vault-relative path
+or an unambiguous title, slug, date-stripped slug or wiki key. When a name matches
+more than one note, read refuses and lists the matching paths. Retry with the
+intended exact path from search or review. It does not choose a source by directory
+iteration order. This is source selection, not proof that a note's claim is true.
+
+Title and wiki-key lookup uses only a complete opening frontmatter block within
+its existing 2,048-character lookup window. Body examples and incomplete headers
+are not note identities. For longer headers, use the exact path (or unique slug).
+This remains the existing simple scalar lookup, not a complete YAML parser.

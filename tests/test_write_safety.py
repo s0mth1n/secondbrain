@@ -90,6 +90,53 @@ class RevisionTests(TempVaultMixin, unittest.TestCase):
         self.assertIn("WAL mode", note["content"])
         self.assertTrue(note["revision"])
 
+    def test_read_refuses_ambiguous_aliases_with_exact_paths(self):
+        self.write_note("brain/lessons/a.md", LESSON_A)
+        self.write_note("brain/decisions/b.md", LESSON_A.replace("LessonRecord", "DecisionRecord"))
+        for key in ("wal-lesson", "WAL mode reduced lock contention"):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, "ambiguous note") as raised:
+                    self.store.read_note(str(self.vault), key)
+                self.assertIn("brain/lessons/a.md", str(raised.exception))
+                self.assertIn("brain/decisions/b.md", str(raised.exception))
+        note = self.store.read_note(str(self.vault), "brain/decisions/b.md")
+        self.assertEqual(note["path"], "brain/decisions/b.md")
+        self.assertIn("DecisionRecord", note["content"])
+
+    def test_read_refuses_cross_field_and_dated_slug_collisions(self):
+        self.write_note("brain/lessons/wal-lesson.md", "# Unrelated note\n")
+        self.write_note("brain/decisions/other.md", LESSON_A)
+        with self.assertRaisesRegex(ValueError, "ambiguous note"):
+            self.store.read_note(str(self.vault), "wal-lesson")
+        self.write_note("brain/lessons/2026-11-12-status.md", "# Old status\n")
+        self.write_note("brain/decisions/status.md", "# New status\n")
+        with self.assertRaisesRegex(ValueError, "ambiguous note"):
+            self.store.read_note(str(self.vault), "status")
+
+    def test_read_aliases_only_from_complete_opening_frontmatter(self):
+        fixtures = {
+            'fenced': '---\ntitle: Real title\n---\n```yaml\nwiki_key: fake-wiki\n```\n',
+            'body': '# Note\ntitle: Body title\nwiki_key: body-wiki\n',
+            'unclosed': '---\ntitle: Unclosed title\nwiki_key: unclosed-wiki\n',
+            'long': '---\ntitle: Long title\n' + ('padding: x\n' * 220) + '---\n',
+        }
+        for name, text in fixtures.items():
+            self.write_note('brain/notes/' + name + '.md', text)
+        for alias in ('fake-wiki', 'Body title', 'body-wiki', 'Unclosed title',
+                      'unclosed-wiki', 'Long title'):
+            with self.subTest(alias=alias):
+                with self.assertRaises(FileNotFoundError):
+                    self.store.read_note(str(self.vault), alias)
+        self.assertEqual(self.store.read_note(str(self.vault), 'Real title')['path'],
+                         'brain/notes/fenced.md')
+        self.assertIn('fake-wiki', self.store.read_note(
+            str(self.vault), 'brain/notes/fenced.md')['content'])
+
+    def test_read_one_note_matching_multiple_fields_is_not_ambiguous(self):
+        self.write_note("brain/lessons/wal-lesson.md", LESSON_A)
+        self.assertEqual(self.store.read_note(str(self.vault), "wal-lesson")["path"],
+                         "brain/lessons/wal-lesson.md")
+
     def test_read_revision_matches_snapshot_during_atomic_replace(self):
         rel = "brain/lessons/a.md"
         self.write_note(rel, LESSON_A)

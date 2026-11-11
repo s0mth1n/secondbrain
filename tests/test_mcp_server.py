@@ -85,6 +85,21 @@ class McpServerMixin:
 
 
 class ProtocolTests(McpServerMixin, unittest.TestCase):
+    def test_ambiguous_read_returns_error_then_exact_path_recovers(self):
+        for name in ("alpha", "beta"):
+            p = self.vault / "brain" / "lessons" / (name + ".md")
+            p.write_text("---\ntitle: Shared source\nwiki_key: shared-source\n---\n" + name)
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        payload, error = self.call_tool("memory_read", {"path": "shared-source"})
+        self.assertTrue(error)
+        self.assertIn("ambiguous note", payload["error"])
+        self.assertIn("brain/lessons/alpha.md", payload["error"])
+        self.assertIn("brain/lessons/beta.md", payload["error"])
+        payload, error = self.call_tool("memory_read", {"path": "brain/lessons/beta.md"})
+        self.assertFalse(error)
+        self.assertEqual(payload["path"], "brain/lessons/beta.md")
+        self.assertTrue(payload["content"].endswith("beta"))
+
     def test_initialize_echoes_supported_client_protocol(self):
         for version in ("2025-06-18", "2025-03-26", "2024-11-05"):
             response = self.request("initialize", {

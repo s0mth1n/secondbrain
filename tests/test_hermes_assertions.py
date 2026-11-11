@@ -22,6 +22,20 @@ class HermesAssertionTests(fixture.VaultCase):
     def call(self, name, args=None):
         return json.loads(self.provider.handle_tool_call('secondbrain_' + name, args or {}))
 
+    def test_native_ambiguous_read_refuses_and_exact_path_recovers(self):
+        for name in ("alpha", "beta"):
+            (self.source.parent / (name + ".md")).write_text(
+                "---\ntitle: Shared source\nwiki_key: shared-source\n---\n" + name)
+        before = {str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+        error = self.call('read', {'path':'shared-source'})
+        self.assertIn('ambiguous note',error['error'])
+        self.assertIn('brain/notes/alpha.md',error['error'])
+        self.assertIn('brain/notes/beta.md',error['error'])
+        read = self.call('read', {'path':'brain/notes/beta.md'})
+        self.assertEqual(read['path'],'brain/notes/beta.md')
+        self.assertTrue(read['content'].endswith('beta'))
+        self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
+
     def test_authoritative_schema_parity_and_bundle(self):
         import assertion_tools
         import mcp_server
