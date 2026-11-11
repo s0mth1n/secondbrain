@@ -77,6 +77,8 @@ class EvidenceTests(unittest.TestCase):
    payload=tools['assertion_put']['inputSchema']['properties']['payload']
    self.assertIn('source_sha256',payload['required']);self.assertEqual(len(payload['oneOf']),2)
    self.assertEqual(tools['assertion_evidence']['inputSchema']['properties']['expected_revision']['pattern'],'^[0-9a-f]{16}$')
+   self.assertEqual(tools['assertion_evidence']['inputSchema']['properties']['expected_revision']['type'],['string','null'])
+   before=self.snapshot();null_e=call('assertion_evidence',{'source_path':'brain/notes/source.md','quote':'Runtime is Rust.','expected_revision':None});self.assertEqual(null_e['quote'],'Runtime is Rust.');self.assertEqual(before,self.snapshot())
    read=call('memory_read',{'path':'brain/notes/source.md'})
    before=self.snapshot();e=call('assertion_evidence',{'source_path':'brain/notes/source.md','quote':'Runtime is Rust.','expected_revision':read['revision']});self.assertEqual(before,self.snapshot())
    self.source.write_bytes(self.raw+b'context changed')

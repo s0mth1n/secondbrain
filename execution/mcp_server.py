@@ -164,7 +164,7 @@ for _name, _op in _ASSERTION_OPS.items():
     elif _op == "evidence":
         _props = {"source_path": {"type": "string", "description": "Exact curated brain Markdown path"},
                   "quote": {"type": "string", "minLength": 1, "maxLength": 8000},
-                  "expected_revision": {"type": "string", "pattern": "^[0-9a-f]{16}$",
+                  "expected_revision": {"type": ["string", "null"], "pattern": "^[0-9a-f]{16}$",
                                         "description": "Optional revision from memory_read; refuses context drift even if quote unchanged"},
                   "start_char": {"type": "integer", "minimum": 0,
                                  "description": "Optional exact raw Unicode char offset, required for repeated quote"}}

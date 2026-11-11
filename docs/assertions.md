@@ -59,7 +59,7 @@ context change refuses even when the selected quote itself is unchanged, for
 example when the speaker above it changed. Reread and reinterpret the full
 context rather than merely replacing the expected revision. A hash prefix is
 the existing read-revision contract, not proof of identity or semantic support.
-Omitting the parameter preserves existing evidence behavior; it does not bind
+Omitting the parameter or passing explicit JSON null preserves existing evidence behavior; it does not bind
 to any earlier read. The returned five-field evidence object is unchanged and
 does not include expected_revision. Put still checks its full source hash.
 
