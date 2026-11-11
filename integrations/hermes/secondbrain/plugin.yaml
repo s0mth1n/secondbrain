@@ -1,5 +1,5 @@
 name: secondbrain
-version: 0.2.2
+version: 0.2.3
 description: "Shared markdown second brain: startup context, per-turn recall, staged raw capture, search/read/remember and explicit reviewed assertion tools."
 hooks:
   - sync_turn

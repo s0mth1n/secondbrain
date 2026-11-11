@@ -275,3 +275,46 @@ specific primary server's existing command entry. Do not add it to a common
 server inherited by subagents. Without the explicit env, selected capture read
 still works and new capture promotion is unavailable. Operator declaration is
 not authenticated user approval. Native Hermes context defaults are separate.
+
+
+### Capture local-loss metadata and ID transition
+
+New captures retain optional `capture_limits` version 1 metadata, not more source
+text. Top-level `field_max_chars` records the configured limit. For each role
+(`prompt`, `assistant`), `input_chars`, `safe_head_chars`, `redacted_chars` and
+`retained_chars` count Python decoded-Unicode characters at the capture API
+input, after the pre-redaction safe-head cut, after redaction, and in the stored
+field. `head_truncated` and `field_truncated` flag those two local cuts separately;
+`redaction_changed` says only that capture-time pattern replacement changed the
+text. It is not a secret detector or a guarantee that no secrets remain. No
+extra source, discarded-tail digest, pre-redaction content or recovery archive
+is saved. Capture size caps include metadata overhead and can be reached
+slightly earlier. Wholly empty retained turns still produce no capture.
+
+Counts describe ONLY the string passed into capture(), which an adapter/parser
+may already have shortened. False local-truncation flags do not establish full
+conversation completeness, speaker identity, accepted recommendations or later
+context. Even an apparently complete retained turn can lack earlier referents
+or later reversals. Known loss is reason to qualify/clarify claims, not proof
+that every supported claim is unusable. Legacy records have unknown local loss;
+never infer metadata by detecting a literal `...[truncated]` substring. Review
+validates count/flag types and consistency with retained fields, not authenticity
+against manual rewrites. Metadata is covered by the canonical-JSON review
+digest and therefore by the existing drift/promotion guard.
+
+New v2 IDs are the first 12 hex characters of SHA256 over canonical JSON of a
+fixed `secondbrain-capture-v2` domain, harness/session/kind, retained role texts
+and stable loss metadata (not timestamp). They prevent equal retained prefixes
+with different local-loss counts/flags from silently reusing another record's
+metadata. They do NOT identify original complete input: equal retained fields
+and equal counts can still collapse different discarded tails. Existing short
+IDs are not an authentication boundary. Existing dedup window is unchanged.
+
+No old record/ID/history is rewritten, backfilled or migrated. Replaying a
+legacy input can stage one new v2 record, then repeat v2 capture dedups as
+before. Old manual readers generally ignore extra JSON fields, but the old
+f09 selected-review parser deliberately rejects unknown shapes. Update capture
+and selected review together; old copied clients may refuse new records until
+updated. Current review accepts exactly legacy fields or legacy fields plus
+validated metadata; legacy local loss remains explicitly unknown. Native plugin
+v0.2.3 includes the updated skill by deliberate re-render only, no live install.

@@ -511,22 +511,47 @@ def captures_dir(vault):
     return os.path.join(state_dir(vault), "captures")
 
 
+def _capture_field(text, limit):
+    """Keep only existing retained text plus loss counts, never discarded bytes.
+
+    Input is what this API received, not an original/full conversation.
+    """
+    text = text or ""
+    head = _safe_head(text, 16 * limit)
+    redacted = redact(head)
+    retained = _clip(redacted, limit)
+    return retained, {"input_chars": len(text), "safe_head_chars": len(head),
+                      "redacted_chars": len(redacted), "retained_chars": len(retained),
+                      "head_truncated": len(head) < len(text),
+                      "field_truncated": len(redacted) > limit,
+                      "redaction_changed": redacted != head}
+
+
 def capture(vault, harness, session_id, project, prompt="", assistant="", kind="turn", cfg=None):
-    """Stage one raw capture. Idempotent per (session, prompt, assistant)."""
+    """Stage raw capture. V2 ID binds retained text and local loss metadata.
+
+    No discarded text/hash is stored. Equal retained fields and loss counts
+    can still collapse distinct discarded tails; this is not full-input identity.
+    Existing v1 records/IDs remain untouched; a replay can stage one new v2 ID.
+    """
     cfg = cfg or load_config(vault)
     if not cfg["hooks"] or not cfg["capture"]:
         return None
     lim = cfg["field_max_chars"]
-    prompt = _clip(redact(_safe_head(prompt, 16 * lim)), lim)
-    assistant = _clip(redact(_safe_head(assistant, 16 * lim)), lim)
+    prompt, prompt_limits = _capture_field(prompt, lim)
+    assistant, assistant_limits = _capture_field(assistant, lim)
+    limits = {"version": 1, "field_max_chars": lim,
+              "prompt": prompt_limits, "assistant": assistant_limits}
     if kind == "turn" and not (prompt.strip() or assistant.strip()):
         return None
-    cid = hashlib.sha256("\x00".join([harness, session_id, kind, prompt, assistant]).encode()
-                         ).hexdigest()[:12]
+    identity = json.dumps(["secondbrain-capture-v2", harness, session_id, kind,
+                           prompt, assistant, limits], sort_keys=True,
+                          ensure_ascii=False, separators=(",", ":"))
+    cid = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:12]
     now = datetime.datetime.now(datetime.timezone.utc)
     rec = {"id": cid, "ts": now.isoformat(), "harness": harness, "session_id": session_id,
            "project": project, "kind": kind, "prompt": prompt, "assistant": assistant,
-           "trust": "raw-unreviewed"}
+           "trust": "raw-unreviewed", "capture_limits": limits}
     d = captures_dir(vault)
     os.makedirs(d, exist_ok=True)
     with _lock(vault, "captures.lock"):

@@ -35,3 +35,11 @@ approval, perform extraction or call a provider. Re-render deliberately; old
 copied plugins do not update themselves. See docs/integrations.md and packaged
 skill for boundaries. Earlier no-raw-promotion statements describe the assertion
 workflow, which still cannot use raw capture sources.
+
+
+Plugin v0.2.3 bundles capture-loss review guidance. New local captures include
+per-role clipping counts/flags and redaction_changed for input received by the
+capture API, never a full-conversation or secret-freedom certificate. New v2 IDs
+bind retained text plus stable counts, not discarded tails. Legacy reads retain
+unknown local loss, no backfill. Update capture and selected-read code together;
+old strict readers refuse new fields until updated. See docs/integrations.md.
