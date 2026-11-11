@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""
+execution/store.py
+Safe shared write path for a secondbrain vault used by several agent
+harnesses at once (Antigravity, Codex, Hermes, ... over MCP or CLI).
+
+Why this exists: Markdown+Git is the canonical storage, but plain file
+writes give no safety when two harness processes write at the same time.
+This module is the single write path and adds three guarantees on top of
+the Markdown store:
+
+1. SERIALIZED WRITES - an exclusive fcntl lock (.secondbrain/write.lock)
+   around every read-modify-write cycle. Works for local processes (stdio
+   MCP servers, CLI); it is not a network lock and does not coordinate
+   across machines (git remains the cross-machine story).
+2. REVISION CHECKS (compare-and-swap) - every note has a revision: the
+   short sha256 of its bytes. Updates must present the revision they read;
+   a stale revision fails with WriteConflict carrying the current revision,
+   so a second writer never silently overwrites the first. Reads are
+   unlocked; only writes serialize.
+3. PROVENANCE LOG - every write appends to a `revisions` table in the
+   vault's SQLite sidecar with actor, source, operation, hash and time.
+   The table survives index rebuilds (rebuild only drops vault/edges/
+   nodes), same as the access_log table. It is metadata, not canonical
+   content: deleting it loses history, never notes.
+
+Writes are atomic (temp file + os.replace). Capture runs a duplicate check
+(dedup.py): an existing note with the same normalized title or wiki_key is
+a hard stop unless force=True; similar-content notes are returned as
+advisory candidates. If the search index is missing it is rebuilt before
+the check, with a filesystem scan as fallback - a missing index never
+silently skips the duplicate check.
+
+This module NEVER commits to git. Recording memory and committing history
+are separate decisions; commit yourself (or use the legacy sb learn path,
+whose documented auto-commit predates this module).
+
+LOCK SCOPE: the write lock coordinates processes on ONE machine only. It
+does nothing across machines - syncing a vault between machines with git
+has no automatic conflict safety beyond git itself.
+
+The OKF scaffold mirrors execution/new-note.sh; unlike that script it does
+not update INDEX.md tables or project capsule YAML (navigational conveniences;
+search and validation do not depend on them).
+
+CLI:
+  store.py capture <type> <slug> [--title T] [--body B] [--tags a,b] [--force]
+                   [--actor A] [--source S]
+  store.py update <path> --expected-revision H [--body B | --body-file F | --append T]
+                   [--actor A] [--source S]
+  store.py rev <path>
+  store.py log [<path>] [--limit N]
+"""
+
+import argparse
+import contextlib
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+_script_dir = Path(__file__).resolve().parent
+sys.path.insert(0, str(_script_dir))
+import dedup  # noqa: E402  (local sibling module)
+
+_repo_root = _script_dir.parent
+_default_vault = _repo_root if (_repo_root / "INDEX.md").exists() else Path.home() / "secondbrain"
+
+
+def vault_root(vault: str = None) -> str:
+    return str(Path(vault or os.environ.get("SECOND_BRAIN_DIR") or _default_vault).resolve())
+
+
+def index_dir(vault: str) -> str:
+    return os.path.join(vault, ".secondbrain")
+
+
+def db_path(vault: str) -> str:
+    return os.path.join(index_dir(vault), "vault.fts5.db")
+
+
+LOCK_NAME = "write.lock"
+
+OKF_TYPES = {
+    "decision": ("brain/decisions", "DecisionRecord", True),
+    "lesson": ("brain/lessons", "LessonRecord", True),
+    "note": ("brain/notes", "Concept", False),
+    "reference": ("brain/references", "Reference", False),
+    "idea": ("brain/ideas", "IdeaRecord", True),
+}
+
+REVISIONS_DDL = """
+CREATE TABLE IF NOT EXISTS revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    op TEXT NOT NULL,
+    actor TEXT,
+    source TEXT,
+    ts REAL NOT NULL
+)
+"""
+
+
+class WriteConflict(Exception):
+    """Expected revision did not match the note on disk."""
+
+    def __init__(self, path: str, current_revision: str):
+        self.path = path
+        self.current_revision = current_revision
+        super().__init__(
+            f"conflict: {path} is at revision {current_revision}; "
+            "re-read the note and retry with the current revision"
+        )
+
+
+class DuplicateError(Exception):
+    """A hard duplicate exists (same normalized title or destination)."""
+
+    def __init__(self, candidates: list):
+        self.candidates = candidates
+        paths = ", ".join(c["path"] for c in candidates)
+        super().__init__(
+            f"duplicate: a note with this title already exists ({paths}); "
+            "update the existing note, choose another title, or retry with force"
+        )
+
+
+def note_revision(abs_path: str) -> str:
+    """Short content hash identifying one exact state of a note."""
+    return hashlib.sha256(Path(abs_path).read_bytes()).hexdigest()[:16]
+
+
+@contextlib.contextmanager
+def write_lock(vault: str):
+    """Exclusive cross-process write lock for this vault."""
+    os.makedirs(index_dir(vault), exist_ok=True)
+    fd = os.open(os.path.join(index_dir(vault), LOCK_NAME), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def ensure_revisions_table(conn: sqlite3.Connection):
+    conn.execute(REVISIONS_DDL)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_revisions_path_ts ON revisions(path, ts)")
+    conn.commit()
+
+
+def log_revision(vault: str, rel_path: str, revision: str, op: str,
+                 actor: str, source: str):
+    try:
+        conn = sqlite3.connect(db_path(vault))
+        try:
+            ensure_revisions_table(conn)
+            conn.execute(
+                "INSERT INTO revisions(path, revision, op, actor, source, ts) "
+                "VALUES (?,?,?,?,?,?)",
+                (rel_path, revision, op, actor or "", source or "",
+                 datetime.datetime.now(datetime.timezone.utc).timestamp()),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as exc:
+        print(f"warning: revision log write failed: {exc}", file=sys.stderr)
+
+
+def _validate_slug(slug: str):
+    """Same guards as new-note.sh: single safe filename token."""
+    if not slug:
+        raise ValueError("slug is empty")
+    if re.search(r"\s", slug):
+        raise ValueError(f"slug contains whitespace: {slug[:120]!r}")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", slug):
+        raise ValueError(
+            f"slug is not a safe filename token: {slug[:120]!r} "
+            "(allowed: letters, digits, dot, underscore, hyphen)")
+    if ".." in slug:
+        raise ValueError("slug contains '..'")
+    if len(slug) > 120:
+        raise ValueError(f"slug is {len(slug)} chars (max 120)")
+
+
+def _resolve_inside(vault: str, rel_path: str) -> str:
+    """Resolve a vault-relative path, refusing escapes. Must be Markdown."""
+    if os.path.isabs(rel_path) or ".." in Path(rel_path).parts:
+        raise ValueError(f"path escapes the vault: {rel_path!r}")
+    if not rel_path.endswith(".md"):
+        raise ValueError(f"not a Markdown note path: {rel_path!r}")
+    abs_path = os.path.realpath(os.path.join(vault, rel_path))
+    vault_real = os.path.realpath(vault)
+    if os.path.commonpath((vault_real, abs_path)) != vault_real:
+        raise ValueError(f"path escapes the vault: {rel_path!r}")
+    return abs_path
+
+
+def _atomic_write(abs_path: str, text: str):
+    os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(abs_path), suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, abs_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _run_indexer(vault: str, *args, timeout=120) -> bool:
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(_script_dir / "indexer.py"), *args],
+            env={**os.environ, "SECOND_BRAIN_DIR": vault},
+            capture_output=True, text=True, check=False, timeout=timeout)
+        if proc.returncode != 0:
+            print(f"warning: indexer {' '.join(args)} failed: "
+                  f"{proc.stderr.strip()[:300]}", file=sys.stderr)
+            return False
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"warning: indexer {' '.join(args)} skipped: {exc}", file=sys.stderr)
+        return False
+
+
+def _fts_upsert(vault: str, abs_path: str):
+    """Index a written note; fall back to a full rebuild if upsert fails."""
+    if not _run_indexer(vault, "--upsert", abs_path, timeout=60):
+        _run_indexer(vault, "--rebuild", vault)
+
+
+def _ensure_index(vault: str) -> bool:
+    """Build the search index when missing, so dedup never silently no-ops."""
+    if os.path.isfile(db_path(vault)):
+        return True
+    return _run_indexer(vault, "--rebuild", vault)
+
+
+def _scaffold(okf_type: str, title: str, slug: str, body: str, tags: list,
+              date: str, stale: str) -> str:
+    """OKF v0.2 note template, mirroring new-note.sh (no project matching)."""
+    tag_lines = "\n".join(f"  - {t}" for t in tags)
+    return f"""---
+type: {okf_type}
+title: "{title}"
+generated:
+  by: agent
+  at: {date}T00:00:00Z
+# new captures record findings; verification stays explicit via the sb verify
+# workflow and is not implied by creating a note.
+verified: []
+stale_after: {stale}T00:00:00Z
+wiki_key: {slug}
+truth_state: current
+links: []
+tags:
+{tag_lines}
+---
+
+# {title}
+
+## Context
+
+## Key Information
+{body}
+
+## Related Knowledge
+- **Vault Index**: [[INDEX]]
+"""
+
+
+def create_note(vault: str, note_type: str, slug: str, title: str = "",
+                body: str = "", tags: list = None, force: bool = False,
+                actor: str = "", source: str = "") -> dict:
+    """Create a note under the write lock, with dedup and provenance."""
+    vault = vault_root(vault)
+    key = note_type.lower()
+    if key not in OKF_TYPES:
+        raise ValueError(f"unknown type: {note_type} "
+                         f"(use: {', '.join(OKF_TYPES)})")
+    slug = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", slug or "")
+    _validate_slug(slug)
+    directory, okf_type, dated = OKF_TYPES[key]
+    today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    filename = f"{today}-{slug}.md" if dated else f"{slug}.md"
+    rel_path = f"{directory}/{filename}"
+    if not title:
+        title = slug.replace("-", " ").title()
+    tags = list(tags or [])
+    if key not in [t.lower() for t in tags]:
+        tags.insert(0, key)
+
+    # The hard duplicate check must never be skipped: build the index if
+    # missing; dedup falls back to a filesystem title scan without it.
+    _ensure_index(vault)
+    duplicates = dedup.find_duplicates(
+        title, body, db_path=db_path(vault), vault=vault)
+    # Same wiki_key/stem anywhere in the vault collides on wikilinks even
+    # when dated filenames differ; treat it as a hard duplicate. Plain
+    # filesystem scan: no dependency on the index or indexer module.
+    stems = {slug.lower(), filename[:-3].lower()}
+    hard_paths = {c["path"] for c in duplicates["hard"]}
+    for root, dirs, files in os.walk(vault):
+        dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.venv']
+        for existing in files:
+            if not existing.endswith('.md'):
+                continue
+            existing_stem = existing[:-3].lower()
+            if existing_stem in stems or re.sub(
+                    r"^\d{4}-\d{2}-\d{2}-", "", existing_stem) in stems:
+                rel = os.path.relpath(os.path.join(root, existing), vault)
+                if rel != rel_path and rel not in hard_paths:
+                    duplicates["hard"].append(
+                        {"path": rel, "title": title, "reason": "same-slug"})
+                    hard_paths.add(rel)
+    if duplicates["hard"] and not force:
+        raise DuplicateError(duplicates["hard"])
+
+    dest = _resolve_inside(vault, rel_path)
+    with write_lock(vault):
+        if os.path.exists(dest):
+            raise DuplicateError(
+                [{"path": rel_path, "title": title, "reason": "same-slug"}])
+        stale = (datetime.datetime.now(datetime.timezone.utc)
+                 + datetime.timedelta(days=90)).strftime("%Y-%m-%d")
+        _atomic_write(dest, _scaffold(okf_type, title, slug, body, tags,
+                                      today, stale))
+        revision = note_revision(dest)
+        log_revision(vault, rel_path, revision, "create", actor, source)
+    _fts_upsert(vault, dest)
+    return {"path": rel_path, "revision": revision,
+            "duplicates": duplicates["similar"]}
+
+
+def update_note(vault: str, rel_path: str, expected_revision: str,
+                content: str = None, append: str = None,
+                actor: str = "", source: str = "") -> dict:
+    """Compare-and-swap update of an existing note under the write lock."""
+    vault = vault_root(vault)
+    if (content is None) == (append is None):
+        raise ValueError("pass exactly one of content= or append=")
+    dest = _resolve_inside(vault, rel_path)
+    with write_lock(vault):
+        if not os.path.isfile(dest):
+            raise FileNotFoundError(f"no such note: {rel_path}")
+        current = note_revision(dest)
+        if expected_revision and expected_revision != current:
+            raise WriteConflict(rel_path, current)
+        old_text = Path(dest).read_text(encoding="utf-8")
+        if append is not None:
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+            who = f" ({actor})" if actor else ""
+            new_text = (old_text.rstrip()
+                        + f"\n\n### {stamp} update{who}\n{append.strip()}\n")
+        else:
+            new_text = content.rstrip() + "\n"
+        _atomic_write(dest, new_text)
+        revision = note_revision(dest)
+        log_revision(vault, rel_path, revision, "update", actor, source)
+    _fts_upsert(vault, dest)
+    return {"path": rel_path, "revision": revision}
+
+
+def revision_history(vault: str, rel_path: str = None, limit: int = 20) -> list:
+    vault = vault_root(vault)
+    if not os.path.isfile(db_path(vault)):
+        return []
+    conn = sqlite3.connect(f"file:{db_path(vault)}?mode=ro", uri=True)
+    try:
+        ensure_readonly = "SELECT name FROM sqlite_master WHERE name='revisions'"
+        if not conn.execute(ensure_readonly).fetchone():
+            return []
+        if rel_path:
+            rows = conn.execute(
+                "SELECT path, revision, op, actor, source, ts FROM revisions "
+                "WHERE path=? ORDER BY ts DESC LIMIT ?", (rel_path, limit)).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT path, revision, op, actor, source, ts FROM revisions "
+                "ORDER BY ts DESC LIMIT ?", (limit,)).fetchall()
+        return [
+            {"path": r[0], "revision": r[1], "op": r[2], "actor": r[3],
+             "source": r[4],
+             "ts": datetime.datetime.fromtimestamp(
+                 r[5], datetime.timezone.utc).isoformat()}
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def read_note(vault: str, path_or_key: str) -> dict:
+    """Read a note by vault-relative path, title, slug or wiki_key."""
+    vault = vault_root(vault)
+    rel = path_or_key.strip()
+    candidate = rel if rel.endswith(".md") and os.path.isfile(
+        os.path.join(vault, rel)) else None
+    if candidate is None:
+        # Scan frontmatter/stems directly: no index dependency for reads.
+        wanted = rel.lower()
+        for root, dirs, files in os.walk(vault):
+            dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.venv']
+            for existing in files:
+                if not existing.endswith('.md'):
+                    continue
+                stem = existing[:-3].lower()
+                stripped = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
+                path = os.path.join(root, existing)
+                if wanted in (stem, stripped):
+                    candidate = os.path.relpath(path, vault)
+                    break
+                try:
+                    with open(path, 'r', encoding='utf-8', errors='ignore') as fp:
+                        head = fp.read(2048)
+                except OSError:
+                    continue
+                for field in ("wiki_key", "title"):
+                    m = re.search(
+                        rf'^{field}:\s*["\']?([^"\'\n]+)["\']?', head,
+                        re.MULTILINE)
+                    if m and m.group(1).strip().strip('"').lower() == wanted:
+                        candidate = os.path.relpath(path, vault)
+                        break
+                if candidate:
+                    break
+            if candidate:
+                break
+    if candidate is None:
+        raise FileNotFoundError(f"no note found for: {path_or_key!r}")
+    abs_path = _resolve_inside(vault, candidate)
+    return {"path": candidate,
+            "revision": note_revision(abs_path),
+            "content": Path(abs_path).read_text(encoding="utf-8")}
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Safe shared write path for secondbrain.")
+    parser.add_argument("--vault", default=None)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    cap = sub.add_parser("capture", help="Create a note with dedup + provenance")
+    cap.add_argument("type")
+    cap.add_argument("slug")
+    cap.add_argument("--title", default="")
+    cap.add_argument("--body", default="")
+    cap.add_argument("--tags", default="")
+    cap.add_argument("--force", action="store_true")
+    cap.add_argument("--actor", default=os.environ.get("SB_ACTOR", ""))
+    cap.add_argument("--source", default="cli")
+
+    upd = sub.add_parser("update", help="CAS update of an existing note")
+    upd.add_argument("path")
+    upd.add_argument("--expected-revision", default="")
+    upd.add_argument("--body", default=None)
+    upd.add_argument("--body-file", default=None)
+    upd.add_argument("--append", default=None)
+    upd.add_argument("--actor", default=os.environ.get("SB_ACTOR", ""))
+    upd.add_argument("--source", default="cli")
+
+    rev = sub.add_parser("rev", help="Print a note's current revision")
+    rev.add_argument("path")
+
+    log = sub.add_parser("log", help="Show the revision/provenance log")
+    log.add_argument("path", nargs="?", default=None)
+    log.add_argument("--limit", type=int, default=20)
+
+    args = parser.parse_args()
+    vault = vault_root(args.vault)
+
+    try:
+        if args.cmd == "capture":
+            tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+            out = create_note(vault, args.type, args.slug, args.title,
+                              args.body, tags, args.force, args.actor, args.source)
+        elif args.cmd == "update":
+            content = args.body
+            if args.body_file:
+                content = Path(args.body_file).read_text(encoding="utf-8")
+            out = update_note(vault, args.path, args.expected_revision,
+                              content=content, append=args.append,
+                              actor=args.actor, source=args.source)
+        elif args.cmd == "rev":
+            out = {"path": args.path,
+                   "revision": note_revision(_resolve_inside(vault, args.path))}
+        else:
+            out = revision_history(vault, args.path, args.limit)
+    except (WriteConflict, DuplicateError, ValueError, FileNotFoundError) as exc:
+        payload = {"error": str(exc)}
+        if isinstance(exc, WriteConflict):
+            payload["current_revision"] = exc.current_revision
+        if isinstance(exc, DuplicateError):
+            payload["candidates"] = exc.candidates
+        print(json.dumps(payload, indent=2))
+        sys.exit(1)
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,26 @@
+# sebrain Git Attributes
+# Configure merge drivers for different file types
+
+# Markdown files with YAML frontmatter - use frontmatter-aware merge driver
+*.md merge=frontmatter
+
+# JSON files - use JSON merge driver (requires git-json-merge)
+*.json merge=json
+
+# YAML files - use frontmatter driver (treats as frontmatter-only)
+*.yaml merge=frontmatter
+*.yml merge=frontmatter
+
+# Binary files - no merge
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.zip binary
+*.tar.gz binary
+*.sqlite binary
+*.db binary
+
+# Work Logs - merge=union for append-only distributed writes
+.work/*.jsonl merge=union

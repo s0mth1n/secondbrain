@@ -1,0 +1,47 @@
+# Temporary and cache directories
+# NOTE: gitignore has no inline comments -- `#` only starts a comment at the
+# beginning of a line, so annotations go on their own line above the pattern.
+.tmp/
+# Derived: SQLite FTS5 index, regenerable via indexer.py --rebuild
+.secondbrain/
+.obsidian/
+# Was only ignored because ruff writes its own .gitignore containing `*`
+.ruff_cache/
+node_modules/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.orig
+*.rej
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+._*
+.Spotlight-V100
+.Trashes
+
+# Editor and IDE artifacts
+*.swp
+*.swo
+*.swn
+*~
+*.bak
+*.tmp
+*.temp
+.vscode/
+.idea/
+*.code-workspace
+
+# Runtime and build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.class
+*.log
+.env
+.venv
+env/
+venv/

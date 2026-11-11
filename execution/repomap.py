@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""
+execution/repomap.py
+AST and symbol-based code skeleton and repository map generator.
+Zero mandatory external dependencies (uses Python built-in ast + regex fallbacks).
+Supports tree-sitter when installed.
+"""
+
+import os
+import sys
+import re
+import ast
+import fnmatch
+import argparse
+from typing import List, Optional
+
+try:
+    from tree_sitter_languages import get_parser
+except ImportError:
+    get_parser = None
+
+IGNORED_DIR_NAMES = {
+    ".git", ".github", "node_modules", "venv", ".venv", "env", ".env",
+    "__pycache__", "target", "dist", "build", ".obsidian", ".cache",
+    "cache", "cachedir", "datasets", "dataset", "raw_data", "checkpoints",
+    "checkpoint", "models_backup", "weights", "hub", ".direnv", ".tox",
+    "site-packages", ".idea", ".vscode", "coverage", ".pytest_cache",
+    ".next", ".nuxt", "out", ".mypy_cache", ".ruff_cache",
+    "final_processed", "data", "logs", ".agents"
+}
+
+IGNORED_EXTENSIONS = {
+    ".pth", ".pt", ".onnx", ".h5", ".tflite", ".bin", ".safetensors",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".zip", ".tar", ".gz", ".7z", ".bz2", ".xz",
+    ".pdf", ".csv", ".tsv", ".parquet", ".sqlite", ".db", ".fts5",
+    ".log", ".lock"
+}
+
+
+def load_gitignore_patterns(repo_path: str) -> List[str]:
+    patterns = []
+    gi_path = os.path.join(repo_path, ".gitignore")
+    if os.path.isfile(gi_path):
+        try:
+            with open(gi_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        patterns.append(line)
+        except OSError:
+            pass
+    return patterns
+
+
+def is_ignored(rel_path: str, is_dir: bool, patterns: List[str]) -> bool:
+    base = os.path.basename(rel_path)
+    if is_dir and (base in IGNORED_DIR_NAMES or base.startswith(".")):
+        return True
+
+    ext = os.path.splitext(rel_path)[1].lower()
+    if not is_dir and ext in IGNORED_EXTENSIONS:
+        return True
+
+    for pat in patterns:
+        if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(base, pat):
+            return True
+        if fnmatch.fnmatch(rel_path, pat + "/*"):
+            return True
+    return False
+
+
+def get_ast_skeleton(filepath: str) -> List[str]:
+    ext = os.path.splitext(filepath)[1].lower()
+
+    # 1. Python files via stdlib ast
+    if ext == ".py":
+        try:
+            with open(filepath, "rb") as f:
+                code = f.read(300_000)
+            tree = ast.parse(code)
+            results = []
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    results.append(f"- function: {node.name}")
+                elif isinstance(node, ast.ClassDef):
+                    results.append(f"- class: {node.name}")
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            results.append(f"  - method: {item.name}")
+            return results
+        except (SyntaxError, ValueError, OSError):
+            return []
+
+    # 2. Go files via regex
+    elif ext == ".go":
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read(300_000)
+            results = []
+            # Functions and methods
+            for m in re.finditer(r"^\s*func\s+(?:\((?:[^)]+)\)\s+)?([a-zA-Z0-9_]+)\s*\(", content, re.MULTILINE):
+                results.append(f"- func: {m.group(1)}")
+            # Structs & interfaces
+            for m in re.finditer(r"^\s*type\s+([a-zA-Z0-9_]+)\s+(struct|interface)", content, re.MULTILINE):
+                results.append(f"- {m.group(2)}: {m.group(1)}")
+            return results
+        except (re.error, OSError):
+            return []
+
+    # 3. Rust files via regex
+    elif ext == ".rs":
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read(300_000)
+            results = []
+            for m in re.finditer(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([a-zA-Z0-9_]+)\s*\(", content, re.MULTILINE):
+                results.append(f"- fn: {m.group(1)}")
+            for m in re.finditer(r"^\s*(?:pub\s+)?(struct|enum|trait)\s+([a-zA-Z0-9_]+)", content, re.MULTILINE):
+                results.append(f"- {m.group(1)}: {m.group(2)}")
+            return results
+        except (re.error, OSError):
+            return []
+
+    # 4. JS/TS files via regex
+    elif ext in (".js", ".jsx", ".ts", ".tsx"):
+        try:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                content = f.read(300_000)
+            results = []
+            for m in re.finditer(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([a-zA-Z0-9_]+)", content, re.MULTILINE):
+                results.append(f"- function: {m.group(1)}")
+            for m in re.finditer(r"^\s*(?:export\s+)?class\s+([a-zA-Z0-9_]+)", content, re.MULTILINE):
+                results.append(f"- class: {m.group(1)}")
+            for m in re.finditer(r"^\s*(?:export\s+)?interface\s+([a-zA-Z0-9_]+)", content, re.MULTILINE):
+                results.append(f"- interface: {m.group(1)}")
+            return results
+        except (re.error, OSError):
+            return []
+
+    # 5. Tree-sitter fallback if installed
+    if get_parser:
+        lang_map = {".c": "c", ".cpp": "cpp", ".h": "c", ".hpp": "cpp", ".java": "java"}
+        lang = lang_map.get(ext)
+        if lang:
+            try:
+                parser = get_parser(lang)
+                with open(filepath, "rb") as f:
+                    code = f.read(200_000)
+                tree = parser.parse(code)
+                results = []
+                for child in tree.root_node.children:
+                    if any(k in child.type for k in ["class", "struct", "function", "method"]):
+                        name = "unknown"
+                        for c in child.children:
+                            if c.type in ["identifier", "name"]:
+                                name = c.text.decode("utf-8", errors="replace")
+                                break
+                        if name != "unknown":
+                            results.append(f"- {child.type.split('_')[0]}: {name}")
+                return results
+            except (ValueError, OSError):
+                pass
+
+    return []
+
+
+def generate_repomap(repo_path: str, max_lines: int = 300, max_tokens: Optional[int] = None, max_depth: int = 4) -> str:
+    repo_name = os.path.basename(repo_path)
+    gitignore_patterns = load_gitignore_patterns(repo_path)
+
+    output = []
+    output.append(f"# Repomap for: {repo_name}")
+    output.append("## Structure\n")
+    output.append("```text")
+
+    lines_emitted = 0
+    chars_emitted = 0
+    max_chars = (max_tokens * 4) if max_tokens else None
+
+    for root, dirs, files in os.walk(repo_path):
+        rel_root = os.path.relpath(root, repo_path)
+        depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+
+        dirs[:] = [
+            d for d in dirs
+            if d not in IGNORED_DIR_NAMES
+            and not d.startswith(".")
+            and not is_ignored(os.path.join(rel_root, d) if rel_root != "." else d, True, gitignore_patterns)
+            and (depth < max_depth)
+        ]
+        dirs.sort()
+        files.sort()
+
+        if rel_root != ".":
+            indent = "  " * (depth - 1)
+            line = f"{indent}/{os.path.basename(root)}"
+            output.append(line)
+            lines_emitted += 1
+            chars_emitted += len(line)
+            if lines_emitted >= max_lines or (max_chars and chars_emitted >= max_chars):
+                output.append("... [repomap truncated to respect token budget]")
+                break
+
+        for f in files:
+            rel_file = os.path.join(rel_root, f) if rel_root != "." else f
+            if is_ignored(rel_file, False, gitignore_patterns):
+                continue
+
+            indent = "  " * depth
+            line = f"{indent}{f}"
+            output.append(line)
+            lines_emitted += 1
+            chars_emitted += len(line)
+            if lines_emitted >= max_lines or (max_chars and chars_emitted >= max_chars):
+                output.append("... [repomap truncated to respect token budget]")
+                break
+
+            filepath = os.path.join(root, f)
+            skeleton = get_ast_skeleton(filepath)
+            for s_line in skeleton:
+                line = f"{indent}  {s_line}"
+                output.append(line)
+                lines_emitted += 1
+                chars_emitted += len(line)
+                if lines_emitted >= max_lines or (max_chars and chars_emitted >= max_chars):
+                    output.append("... [repomap truncated to respect token budget]")
+                    break
+
+            if lines_emitted >= max_lines or (max_chars and chars_emitted >= max_chars):
+                break
+        if lines_emitted >= max_lines or (max_chars and chars_emitted >= max_chars):
+            break
+
+    output.append("```\n")
+    return "\n".join(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="AST-based code skeleton and repository map generator.")
+    parser.add_argument("repo_path", help="Path to target git repository or codebase")
+    parser.add_argument("--max-lines", type=int, default=300, help="Maximum repomap output lines (default: 300)")
+    parser.add_argument("--max-tokens", type=int, default=None, help="Maximum token budget (translates to character limits)")
+    parser.add_argument("--max-depth", type=int, default=4, help="Maximum directory depth (default: 4)")
+
+    args = parser.parse_args()
+    repo_path = os.path.abspath(args.repo_path)
+
+    if not os.path.isdir(repo_path):
+        print(f"Error: Directory {repo_path} does not exist.", file=sys.stderr)
+        sys.exit(1)
+
+    print(generate_repomap(repo_path, max_lines=args.max_lines, max_tokens=args.max_tokens, max_depth=args.max_depth))
+
+
+if __name__ == "__main__":
+    main()

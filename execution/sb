@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# sb — Second Brain Unified CLI Helper
+# Fast, token-efficient, zero-overhead interface for agents and humans.
+
+set -euo pipefail
+
+REAL_SCRIPT="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "${REAL_SCRIPT}")" && pwd)"
+DEFAULT_VAULT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VAULT_DIR="${SECOND_BRAIN_DIR:-${DEFAULT_VAULT}}"
+EXEC_DIR="${SCRIPT_DIR}"
+PYTHON_BIN="${SB_PYTHON:-${VAULT_DIR}/.venv/bin/python}"
+[[ -x "$PYTHON_BIN" ]] || PYTHON_BIN="python3"
+
+case "${1:-help}" in
+    search)
+        shift
+        "${EXEC_DIR}/search-fts.sh" "$@"
+        ;;
+    capsule)
+        shift
+        "${EXEC_DIR}/context-capsule.sh" "$@"
+        ;;
+    context)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/context.py" "$@"
+        ;;
+    pack)
+        shift
+        "${EXEC_DIR}/context-pack.sh" "$@"
+        ;;
+    backlinks)
+        shift
+        "${EXEC_DIR}/backlinks.sh" "$@"
+        ;;
+    lineage)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/lineage.py" "$@"
+        ;;
+    distill)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/distill.py" "$@"
+        ;;
+    mcp)
+        shift
+        exec "$PYTHON_BIN" "${EXEC_DIR}/mcp_server.py" "$@"
+        ;;
+    capture)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/store.py" capture "$@"
+        ;;
+    update)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/store.py" update "$@"
+        ;;
+    rev)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/store.py" rev "$@"
+        ;;
+    note)
+        shift
+        "${EXEC_DIR}/new-note.sh" "$@"
+        ;;
+    learn)
+        shift
+        TYPE="${1:-lesson}"
+        SLUG="${2:-}"
+        CONTENT="${3:-}"
+        shift 3 2>/dev/null || true
+        "${EXEC_DIR}/new-note.sh" "$TYPE" "$SLUG" --body "$CONTENT" "$@"
+        ;;
+    ingest)
+        shift
+        "${EXEC_DIR}/ingest-project.sh" "$@"
+        ;;
+    clean)
+        shift
+        "${EXEC_DIR}/clean-vault.sh" "$@"
+        ;;
+    audit)
+        shift
+        "${EXEC_DIR}/audit-edges.sh" "$@"
+        ;;
+    edge)
+        shift
+        "${EXEC_DIR}/add-edge.sh" "$@"
+        ;;
+    relay)
+        shift
+        "${EXEC_DIR}/relay.sh" "$@"
+        ;;
+    handoff)
+        shift
+        if [[ "${1:-}" == "--ack" || "${1:-}" == "ack" ]]; then
+            shift
+            "${EXEC_DIR}/relay.sh" ack "$@"
+        else
+            "${EXEC_DIR}/relay.sh" handoff "$@"
+        fi
+        ;;
+    ack)
+        shift
+        "${EXEC_DIR}/relay.sh" ack "$@"
+        ;;
+    inbox)
+        shift
+        RAW_DIR="${VAULT_DIR}/raw"
+        mkdir -p "$RAW_DIR"
+        INBOX_FILE="${RAW_DIR}/inbox.md"
+        TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+        MSG="$*"
+        if [[ -z "$MSG" ]]; then
+            echo "Usage: sb inbox <note or insight>" >&2
+            exit 1
+        fi
+        echo "- **${TIMESTAMP}**: ${MSG}" >> "$INBOX_FILE"
+        git -C "$VAULT_DIR" add "$INBOX_FILE"
+        if ! git -C "$VAULT_DIR" diff --cached --quiet; then
+            git -C "$VAULT_DIR" commit -m "docs(raw): capture inbox note"
+        fi
+        echo "[OK] Captured to raw/inbox.md"
+        ;;
+    status)
+        shift
+        "${EXEC_DIR}/relay.sh" status "$@"
+        ;;
+    validate)
+        shift
+        "${EXEC_DIR}/ci-validate.sh" "$@"
+        ;;
+    refresh)
+        shift
+        "${EXEC_DIR}/refresh-project.sh" "$@"
+        ;;
+    verify)
+        shift
+        "${EXEC_DIR}/verify-note.sh" "$@"
+        ;;
+    suggest|connect)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/suggest-links.py" "$@"
+        ;;
+    stats|graph)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/graph-stats.py" "$@"
+        ;;
+    conflicts)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/conflicts.py" "$@"
+        ;;
+    heat)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/heat.py" "$@"
+        ;;
+    health)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/graph-health.py" "$@"
+        ;;
+    sync)
+        shift
+        "${EXEC_DIR}/auto-sync.sh" "$@"
+        ;;
+    boot-index)
+        shift
+        "$PYTHON_BIN" "${EXEC_DIR}/compile-index.py" "$@"
+        ;;
+    help|--help|-h)
+        echo "sb — Second Brain Unified CLI Helper"
+        echo ""
+        echo "Usage:"
+        echo "  sb context <project> [--agent <name>] [--max-tokens N]  (Bounded LLM working context injection)"
+        echo "  sb search <query> [--hops N] [--limit N] [--type ...] [--status active|superseded|all]"
+        echo "  sb lineage <slug> [--tree | --mermaid | --json]         (Trace decision evolution)"
+        echo "  sb suggest <slug> [--auto-wire] [--top-k N]             (Discover latent semantic graph links)"
+        echo "  sb stats [--json]                                       (Knowledge graph topology & density metrics)"
+        echo "  sb handoff --from <agent> --to <target> --task \"...\"     (Multi-agent task handoff)"
+        echo "  sb handoff --ack [--agent <name>]                       (Acknowledge/clear pending handoff)"
+        echo "  sb inbox \"<micro-learning or quick note>\"               (Zero-ceremony fast capture to raw/inbox.md)"
+        echo "  sb relay stamp --agent <name> --summary \"...\"           (Update agent baton)"
+        echo "  sb status                                               (Multi-agent baton dashboard)"
+        echo "  sb capsule <project>                                    (AST repomap & profile)"
+        echo "  sb pack <note-path> [--hops 2]                          (Context pack for note graph)"
+        echo "  sb backlinks <slug-or-path>                             (Fast SQLite backlink query)"
+        echo "  sb edge <note> <predicate> <target> [source_id]         (Add typed graph edge)"
+        echo "  sb note <decision|lesson|note|idea|reference> <slug>    (Create OKF v0.2 note)"
+        echo "  sb learn <decision|lesson|note> <slug> \"<content>\"       (Zero-ceremony fast capture)"
+        echo "  sb distill <file> [--category ...] [--title ...]        (Distill raw notes/logs to OKF v0.2)"
+        echo "  sb mcp                                                  (MCP stdio server for Antigravity/Codex/Hermes/...)"
+        echo "  sb capture <type> <slug> [--body ...] [--force]         (Safe capture: dedup + lock + provenance)"
+        echo "  sb update <path> --expected-revision H [--append ...]   (CAS update, safe across harnesses)"
+        echo "  sb rev <path>                                           (Print a note's current revision)"
+        echo "  sb ingest <path-to-repo>                                (Ingest repo into context)"
+        echo "  sb refresh <project-name | --all>                       (Regenerate AST repomaps)"
+        echo "  sb verify [--list | <slug>]                             (Human verification triage)"
+        echo "  sb clean [--dry-run]                                    (Vault hygiene & auto-healing)"
+        echo "  sb conflicts [--json]                                   (Truth-state & contradiction audit)"
+        echo "  sb heat [--days N] [--json]                             (Access heat: hot/cold memory report)"
+        echo "  sb validate                                             (Run 8-point CI test suite)"
+        echo "  sb sync                                                 (Periodic git auto-sync)"
+        exit 0
+        ;;
+    *)
+        echo "Unknown command: $1. Run 'sb help' for usage." >&2
+        exit 1
+        ;;
+esac

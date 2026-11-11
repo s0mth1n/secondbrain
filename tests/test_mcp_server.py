@@ -1,0 +1,239 @@
+"""Contract tests for the MCP stdio server (mcp_server.py).
+
+Spawns the server as a subprocess over newline-delimited JSON-RPC 2.0 and
+exercises the protocol: initialize, tools/list, tools/call round trip
+(capture -> search -> read -> update with CAS conflict), unknown methods and
+notifications. These are protocol contract tests run against a temp vault;
+they are not end-to-end tests inside installed harness clients.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXECUTION_DIR = REPO_ROOT / "execution"
+
+
+class McpServerMixin:
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.vault = Path(self.tmp.name)
+        self.execution = self.vault / "execution"
+        self.execution.mkdir()
+        for name in ("indexer.py", "search-fts.sh", "dedup.py", "store.py",
+                     "mcp_server.py", "context.py"):
+            shutil.copy2(EXECUTION_DIR / name, self.execution / name)
+        (self.vault / "brain" / "lessons").mkdir(parents=True)
+        (self.vault / "INDEX.md").write_text("# Index\n")
+        env = {**os.environ, "SECOND_BRAIN_DIR": str(self.vault),
+               "SB_ACTOR": "test-harness"}
+        self.proc = subprocess.Popen(
+            [sys.executable, str(self.execution / "mcp_server.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env)
+        self.next_id = 0
+
+    def tearDown(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+        self.tmp.cleanup()
+
+    def send(self, message):
+        self.proc.stdin.write(json.dumps(message) + "\n")
+        self.proc.stdin.flush()
+
+    def request(self, method, params=None):
+        self.next_id += 1
+        req = {"jsonrpc": "2.0", "id": self.next_id, "method": method}
+        if params is not None:
+            req["params"] = params
+        self.send(req)
+        line = self.proc.stdout.readline()
+        self.assertTrue(line, "server closed stdout without responding")
+        response = json.loads(line)
+        self.assertEqual(response.get("id"), self.next_id)
+        return response
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self.send(msg)
+
+    def call_tool(self, name, arguments=None):
+        response = self.request("tools/call",
+                                {"name": name, "arguments": arguments or {}})
+        self.assertNotIn("error", response, json.dumps(response))
+        result = response["result"]
+        text = result["content"][0]["text"]
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = text
+        return payload, result.get("isError", False)
+
+
+class ProtocolTests(McpServerMixin, unittest.TestCase):
+    def test_initialize_echoes_supported_client_protocol(self):
+        for version in ("2025-06-18", "2025-03-26", "2024-11-05"):
+            response = self.request("initialize", {
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": {"name": "contract-test", "version": "0"},
+            })
+            result = response["result"]
+            self.assertEqual(result["protocolVersion"], version)
+            self.assertEqual(result["serverInfo"]["name"], "secondbrain")
+            self.assertIn("tools", result["capabilities"])
+            self.tearDown()  # fresh server for the next version
+            self.setUp()
+
+    def test_initialize_negotiates_down_for_unsupported_version(self):
+        response = self.request("initialize",
+                                {"protocolVersion": "2999-01-01"})
+        # Not a blind echo: the server answers with its newest supported
+        # version so the client can decide whether it can continue.
+        self.assertEqual(response["result"]["protocolVersion"], "2025-06-18")
+
+    def test_initialize_defaults_version_when_client_sends_none(self):
+        response = self.request("initialize", {"capabilities": {}})
+        self.assertEqual(response["result"]["protocolVersion"], "2025-06-18")
+
+    def test_request_before_initialize_rejected(self):
+        response = self.request("tools/list")
+        self.assertEqual(response["error"]["code"], -32600)
+        self.assertIn("initialize", response["error"]["message"])
+        response = self.request("tools/call",
+                                {"name": "memory_search",
+                                 "arguments": {"query": "x"}})
+        self.assertEqual(response["error"]["code"], -32600)
+
+    def test_double_initialize_rejected(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        response = self.request("initialize",
+                                {"protocolVersion": "2025-06-18"})
+        self.assertEqual(response["error"]["code"], -32600)
+
+    def test_tools_list(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        response = self.request("tools/list")
+        names = {t["name"] for t in response["result"]["tools"]}
+        self.assertEqual(names, {"memory_search", "memory_read",
+                                 "memory_capture", "memory_update",
+                                 "memory_context"})
+        for tool in response["result"]["tools"]:
+            self.assertIn("inputSchema", tool)
+
+    def test_unknown_method_error(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        response = self.request("bogus/method")
+        self.assertEqual(response["error"]["code"], -32601)
+
+    def test_unknown_tool_error(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        response = self.request("tools/call", {"name": "nope", "arguments": {}})
+        self.assertEqual(response["error"]["code"], -32602)
+
+    def test_notification_gets_no_response(self):
+        # If the notification wrongly got a response, the ping below would
+        # read THAT response and its id would mismatch.
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        self.notify("notifications/initialized")
+        self.notify("ping")
+        response = self.request("ping")
+        self.assertEqual(response["result"], {})
+
+    def test_parse_error(self):
+        self.proc.stdin.write("not json\n")
+        self.proc.stdin.flush()
+        response = json.loads(self.proc.stdout.readline())
+        self.assertEqual(response["error"]["code"], -32700)
+
+
+class ToolRoundTripTests(McpServerMixin, unittest.TestCase):
+    def test_capture_search_read_update_roundtrip(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+
+        payload, is_error = self.call_tool("memory_capture", {
+            "type": "lesson", "slug": "mcp-roundtrip",
+            "title": "MCP roundtrip lesson",
+            "body": "Captured over the MCP stdio transport.",
+            "tags": ["mcp"], "actor": "codex",
+        })
+        self.assertFalse(is_error, json.dumps(payload))
+        path = payload["path"]
+        rev1 = payload["revision"]
+        self.assertTrue((self.vault / path).is_file())
+
+        payload, is_error = self.call_tool("memory_search",
+                                           {"query": "roundtrip MCP"})
+        self.assertFalse(is_error)
+        self.assertTrue(any(h["path"] == path for h in payload),
+                        json.dumps(payload))
+
+        payload, is_error = self.call_tool("memory_read", {"path": path})
+        self.assertFalse(is_error)
+        self.assertEqual(payload["revision"], rev1)
+        self.assertIn("Captured over the MCP stdio transport.", payload["content"])
+
+        # Stale revision: conflict carrying the current revision.
+        payload, is_error = self.call_tool("memory_update", {
+            "path": path, "expected_revision": "deadbeefdeadbeef",
+            "append": "stale write",
+        })
+        self.assertTrue(is_error)
+        self.assertEqual(payload["current_revision"], rev1)
+        self.assertNotIn("stale write", (self.vault / path).read_text())
+
+        # Correct revision: succeeds and advances the revision.
+        payload, is_error = self.call_tool("memory_update", {
+            "path": path, "expected_revision": rev1,
+            "append": "Confirmed from a second harness.", "actor": "hermes",
+        })
+        self.assertFalse(is_error, json.dumps(payload))
+        self.assertNotEqual(payload["revision"], rev1)
+        self.assertIn("second harness", (self.vault / path).read_text())
+
+    def test_tool_failure_is_result_iserror_not_protocol_error(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        response = self.request("tools/call", {
+            "name": "memory_read", "arguments": {"path": "missing-note"}})
+        self.assertNotIn("error", response)
+        result = response["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("no note found",
+                      json.loads(result["content"][0]["text"])["error"])
+
+    def test_capture_duplicate_title_returns_candidates(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        self.call_tool("memory_capture", {
+            "type": "lesson", "slug": "dup-one",
+            "title": "Duplicate title lesson", "body": "first"})
+        payload, is_error = self.call_tool("memory_capture", {
+            "type": "lesson", "slug": "dup-two",
+            "title": "Duplicate title lesson", "body": "second"})
+        self.assertTrue(is_error)
+        self.assertEqual(payload["candidates"][0]["reason"], "same-title")
+
+    def test_memory_context_tool_responds(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        # A context pack for a project with no capsule still returns a
+        # well-formed tool result (content may note missing pieces).
+        _payload, is_error = self.call_tool("memory_context",
+                                            {"project": "nonexistent"})
+        self.assertFalse(is_error)
+
+
+if __name__ == "__main__":
+    unittest.main()

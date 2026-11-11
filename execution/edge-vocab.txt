@@ -1,0 +1,50 @@
+# OKF v0.2 controlled predicate vocabulary
+#
+# SINGLE SOURCE OF TRUTH for typed frontmatter edges (`links[].rel`).
+# Read by:
+#   execution/add-edge.sh       (writer - validates a new edge)
+#   execution/audit-edges.sh    (auditor - validates the whole vault)
+#   execution/migrate-edges.py  (idempotent schema/edge migrator)
+#
+# Previously this list was duplicated inline in add-edge.sh and audit-edges.sh.
+# The two copies drifted, and the writer was upgraded to the 5-field edge
+# schema (source_id/valid_from/confidence) while the 341 pre-existing edges
+# were never migrated - wedging the 10-minute auto-commit safety net for
+# 6 days. One file. Both scripts read it. Never inline the list again.
+#
+# FORMAT CONTRACT: one predicate per line. Lines starting with '#' and blank
+# lines are ignored. Anything after a '#' is a comment. Keep it that way.
+
+# --- Core relations: structural / epistemic ------------------------------
+implements
+derived_from
+supersedes
+contradicts
+references
+related_to
+
+# --- Inverted relations --------------------------------------------------
+# These express the reverse direction of a core relation. An edge record has
+# no node-valued source field (source_id is provenance, not a node), so the
+# inversion cannot be encoded by swapping operands; they are first-class.
+# Inverse of references.
+used_by
+# Inverse of derived_from.
+prerequisite_for
+# Inverse of supersedes.
+superseded_by
+
+# --- Domain relations ----------------------------------------------------
+# Distinct semantics observed in real use. Retained rather than forced into a
+# core bucket, because collapsing them (e.g. 48 `informs` edges into
+# `related_to`) would destroy real meaning.
+informs
+extends
+mitigates
+documents
+synthesizes
+improves
+# "This note provides background context for X", as distinct from a bare
+# cross-reference. Kept separate from related_to (see brain/references/
+# lfx-mentorship-program.md -> 2026-08-30-lfx-mentorship-analysis-summary).
+context_for

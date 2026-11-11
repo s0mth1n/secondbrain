@@ -1,0 +1,19 @@
+project: example-project
+status: active
+description: "Demonstration repository illustrating project context capsules and repomaps"
+path: "~/pro/example-project"
+files:
+  decisions:
+    - brain/decisions/2026-01-01-example-architecture-decision.md
+  lessons:
+    - brain/lessons/2026-01-01-example-debugging-lesson.md
+  notes:
+    - brain/notes/example-knowledge-note.md
+  references:
+    - brain/references/example-reference-doc.md
+  ideas:
+    - brain/ideas/2026-01-01-example-experiment-idea.md
+tags:
+  - example
+  - template
+last_updated: "2026-01-01"
