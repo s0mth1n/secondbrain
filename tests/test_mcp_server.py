@@ -131,7 +131,8 @@ class ProtocolTests(McpServerMixin, unittest.TestCase):
         names = {t["name"] for t in response["result"]["tools"]}
         self.assertEqual(names, {"memory_search", "memory_read",
                                  "memory_capture", "memory_update",
-                                 "memory_context"})
+                                 "memory_context", "assertion_subject", "assertion_put",
+                                 "assertion_get", "assertion_retract", "assertion_validate"})
         for tool in response["result"]["tools"]:
             self.assertIn("inputSchema", tool)
 

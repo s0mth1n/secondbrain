@@ -147,6 +147,26 @@ TOOLS = [
     },
 ]
 
+# Explicit reviewed assertion operations only. No automatic recall/extraction.
+_ASSERTION_OPS = {
+    "assertion_subject": "subject", "assertion_put": "assert",
+    "assertion_retract": "retract", "assertion_get": "get", "assertion_validate": "validate",
+}
+for _name, _op in _ASSERTION_OPS.items():
+    _props = {"payload": {"type": "object"}, "request_id": {"type": "string"}, "actor": {"type": "string"}}
+    _required = ["payload", "request_id"]
+    if _op == "get":
+        _props = {"subject_id": {"type": "string"}, "predicate": {"type": "string"},
+                  "valid_at": {"type": "string"}, "limit": {"type": "integer"},
+                  "max_bytes": {"type": "integer"}, "offset": {"type": "integer"}}
+        _required = []
+    elif _op == "validate":
+        _props = {}; _required = []
+    TOOLS.append({"name": _name,
+        "description": "Explicit reviewed assertion " + _op + ". Source quote matching is not truth, identity or entailment. No automatic recall. Put payload requires exact subject_id, predicate, value XOR object_id, source_path, source_sha256, quote/start_char/end_char and claim_kind; optional scope/observed_at/valid_from/valid_to/revalidates. Subject payload: label. Retract: assertion_id/reason. Use exact IDs returned by subject registration. Quotes become canonical private backup/Git content.",
+        "inputSchema": {"type": "object", "properties": _props, "required": _required, "additionalProperties": False}})
+
+
 _TOOL_NAMES = {t["name"] for t in TOOLS}
 
 
@@ -176,6 +196,20 @@ def _run(args, timeout=90):
 def call_tool(name, arguments):
     args = arguments or {}
     actor = args.get("actor") or DEFAULT_ACTOR
+
+    if name in _ASSERTION_OPS:
+        import assertions
+        operation = _ASSERTION_OPS[name]
+        try:
+            if operation == "get":
+                return _tool_text(assertions.query(VAULT, **args))
+            if operation == "validate":
+                with store.write_lock(VAULT):
+                    result = {"valid": True, "events": len(assertions.load(VAULT)), "authenticity": "not_verified"}
+                return _tool_text(result)
+            return _tool_text(assertions.write(VAULT, operation, args["payload"], args["request_id"], actor))
+        except (ValueError, OSError, RuntimeError, TypeError, KeyError) as exc:
+            return _tool_text({"error": str(exc)}, True)
 
     if name == "memory_search":
         cmd = ["bash", str(_script_dir / "search-fts.sh"), args["query"],
