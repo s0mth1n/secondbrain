@@ -125,6 +125,8 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
                 SELECT path, title, truth_state, content
                 FROM vault
                 WHERE plane = 'institutional'
+                  AND LOWER(TRIM(COALESCE(truth_state, '')))
+                      IN ('active', 'current', '', 'superseded')
                   AND (path LIKE ? OR tags LIKE ? OR title LIKE ?
                        OR path LIKE ? OR tags LIKE ? OR title LIKE ?)
                 ORDER BY (CASE WHEN truth_state = 'superseded' THEN 1 ELSE 0 END) ASC
@@ -145,7 +147,7 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
                     if len(summary_lines) >= 3:
                         break
                 excerpt = " ".join(summary_lines)[:250]
-                truth_state = (r["truth_state"] or "active").lower()
+                truth_state = (r["truth_state"] or "active").strip().lower()
 
                 note_info = {
                     "file": r["path"],
@@ -156,7 +158,7 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
 
                 if truth_state == "superseded":
                     superseded_notes.append(note_info)
-                else:
+                elif truth_state in ("active", "current", ""):
                     active_notes.append(note_info)
 
             return active_notes[:max_items], superseded_notes[:max_items]
@@ -197,8 +199,8 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
 
             title_m = re.search(r"title:\s*[\"']?([^\"'\n]+)[\"']?", fm)
             title = title_m.group(1) if title_m else os.path.basename(f)
-            truth_m = re.search(r"truth_state:\s*([a-zA-Z0-9_-]+)", fm)
-            truth_state = truth_m.group(1).lower() if truth_m else "active"
+            truth_m = re.search(r"^truth_state:[ \t]*(.*)$", fm, re.MULTILINE)
+            truth_state = truth_m.group(1).strip().strip("\"'").lower() if truth_m else "active"
 
             body = content[fm_match.end():].strip()
             summary_lines = []
@@ -220,7 +222,7 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
 
             if truth_state == "superseded":
                 superseded_notes.append(note_info)
-            else:
+            elif truth_state in ("active", "current", ""):
                 active_notes.append(note_info)
 
     return active_notes[:max_items], superseded_notes[:max_items]
