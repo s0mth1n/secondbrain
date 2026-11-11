@@ -16,7 +16,7 @@ import os
 import re
 import sqlite3
 import argparse
-from typing import List, Dict, Tuple, Set, Optional
+from typing import List, Dict, Set, Optional
 from pathlib import Path
 
 _script_dir = Path(__file__).resolve().parent

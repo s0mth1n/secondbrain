@@ -166,54 +166,6 @@ def build(
     return G, kept
 
 
-def null_betweenness(
-    G: nx.Graph, nswap: int, iters: int, seed: int
-) -> tuple[float, float, dict[str, float]]:
-    """Degree-preserving null model.
-
-    Returns (max_null_betweenness, mean_null, percentile_by_node) computed over
-    the giant component. Randomly rewires the graph while preserving every
-    node's degree, which is exactly the comparison that makes a centralization
-    number interpretable: it asks whether the observed structure differs from
-    wiring of the same degrees at random.
-    """
-    if G.number_of_nodes() < 4:
-        return 0.0, 0.0, {}
-    rng = random.Random(seed)
-    scores: dict[str, list[float]] = defaultdict(list)
-    maxima: list[float] = []
-    for _ in range(iters):
-        H = nx.Graph()
-        H.add_nodes_from(G.nodes())
-        for u, v in G.edges():
-            H.add_edge(u, v)
-        # Sparse graphs need far more attempts than swaps or this never converges.
-        try:
-            nx.double_edge_swap(H, nswap=nswap, max_tries=nswap * 500, seed=rng.randint(0, 2**31))
-        except Exception:
-            pass
-        comps = [c for c in nx.connected_components(H) if len(c) > 2]
-        if not comps:
-            continue
-        gi = H.subgraph(max(comps, key=len))
-        try:
-            bc = nx.betweenness_centrality(gi, normalized=True)
-        except Exception:
-            continue
-        if not bc:
-            continue
-        maxima.append(max(bc.values()))
-        for n, v in bc.items():
-            scores[n].append(v)
-    if not maxima:
-        return 0.0, 0.0, {}
-    pct: dict[str, float] = {}
-    for n, vals in scores.items():
-        observed = None
-        pct[n] = 0.0
-    return max(maxima), statistics.fmean(maxima), pct
-
-
 def percentiles(observed: dict[str, float], samples: dict[str, list[float]]) -> dict[str, float]:
     """Percentile of each observed value within its own null distribution."""
     out: dict[str, float] = {}
@@ -289,7 +241,6 @@ def analyse(
                     sigma = (C / Cr_mean) / (L / Lr_mean)
                     path_ratio = L / Lr_mean
                     clustering_random = Cr_mean
-                    sigma = (C / statistics.fmean(Crs)) / (L / statistics.fmean(Lrs))
         except Exception:
             pass
 

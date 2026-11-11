@@ -8,9 +8,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 VAULT_DIR="${SECOND_BRAIN_DIR:-${REPO_ROOT}}"
-VAULT_PATH="${VAULT_DIR}/brain"
-VAULT_ROOT="${VAULT_DIR}"
-VAULT="${VAULT_DIR}"
 DRY_RUN=false
 
 if [[ "${1:-}" == "--dry-run" ]]; then

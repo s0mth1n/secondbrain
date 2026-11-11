@@ -35,23 +35,6 @@ _repo_root = _script_dir.parent
 _default_vault = _repo_root if (_repo_root / "INDEX.md").exists() else Path.home() / "secondbrain"
 VAULT_DIR = str(Path(os.environ.get("SECOND_BRAIN_DIR") or _default_vault))
 
-ACCESS_LOG_SCHEMA = """
-CREATE TABLE IF NOT EXISTS access_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    path TEXT NOT NULL,
-    query TEXT,
-    ts REAL NOT NULL
-)
-"""
-
-
-def ensure_access_log(conn: sqlite3.Connection) -> None:
-    conn.execute(ACCESS_LOG_SCHEMA)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_access_log_path_ts ON access_log(path, ts)"
-    )
-
-
 def report(db_path: str, days: int, limit: int):
     since = time.time() - days * 86400
     if days < 1 or limit < 1:
