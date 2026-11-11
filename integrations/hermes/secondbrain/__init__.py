@@ -1,0 +1,222 @@
+"""Hermes MemoryProvider adapter for the secondbrain vault.
+
+Thin: every behavior (context, recall, capture, writes) is delegated to
+<vault>/execution/harness.py and store.py so Codex, Antigravity and Hermes
+share one implementation.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+try:  # real Hermes
+    from agent.memory_provider import MemoryProvider
+except Exception:  # pragma: no cover - lets the module import outside Hermes (tests, tooling)
+    from abc import ABC, abstractmethod
+
+    class MemoryProvider(ABC):  # minimal stand-in; Hermes supplies the real ABC
+        @property
+        @abstractmethod
+        def name(self) -> str: ...
+        @abstractmethod
+        def is_available(self) -> bool: ...
+        @abstractmethod
+        def initialize(self, session_id: str, **kwargs) -> None: ...
+        @abstractmethod
+        def get_tool_schemas(self) -> list: ...
+
+try:
+    from agent.memory_provider import spawn_context_thread
+except Exception:  # pragma: no cover
+    def spawn_context_thread(target, *, name, daemon=True, **kw):
+        return threading.Thread(target=target, name=name, daemon=daemon)
+
+
+def _find_vault(hermes_home: str = "") -> str:
+    here = Path(__file__).resolve().parent
+    cands = []
+    if hermes_home:
+        try:
+            cfg = json.loads((Path(hermes_home) / "secondbrain.json").read_text())
+            cands.append(cfg.get("vault", ""))
+        except (OSError, ValueError):
+            pass
+    try:
+        cands.append((here / "vault_path.txt").read_text().strip())
+    except OSError:
+        pass
+    cands.append(os.environ.get("SECOND_BRAIN_DIR", ""))
+    for c in cands:
+        if c and (Path(c).expanduser() / "execution" / "harness.py").is_file():
+            return str(Path(c).expanduser().resolve())
+    return ""
+
+
+def _load_core(vault: str):
+    """Load the vault's own bridge by path (no pip, no shared module state)."""
+    ex = str(Path(vault) / "execution")
+    if ex not in sys.path:
+        sys.path.insert(0, ex)
+    spec = importlib.util.spec_from_file_location("secondbrain_harness", Path(ex) / "harness.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    import store  # noqa: WPS433 - resolved from the vault's execution dir
+    return mod, store
+
+
+class SecondBrainProvider(MemoryProvider):
+    pre_compress_checkpoint_api_version = 1
+
+    def __init__(self) -> None:
+        self._vault = ""
+        self._core = None
+        self._store = None
+        self._session = ""
+        self._project = "secondbrain"
+        self._primary = True
+        self._start_ctx: Optional[str] = None
+        self._thread: Optional[threading.Thread] = None
+        self._home = ""
+
+    # -- identity / availability ------------------------------------------
+    @property
+    def name(self) -> str:
+        return "secondbrain"
+
+    def is_available(self) -> bool:  # config/files only, no network
+        return bool(_find_vault(os.environ.get("HERMES_HOME", "")))
+
+    def initialize(self, session_id: str, **kwargs) -> None:
+        self._home = kwargs.get("hermes_home", "") or os.environ.get("HERMES_HOME", "")
+        self._vault = _find_vault(self._home)
+        self._session = session_id
+        self._primary = kwargs.get("agent_context", "primary") == "primary"
+        cwd = kwargs.get("cwd") or ""
+        self._cwd = cwd
+        if self._vault:
+            self._core, self._store = _load_core(self._vault)
+            self._project = self._core.project_name(cwd) if cwd else "secondbrain"
+
+    # -- startup context (static for the session) --------------------------
+    def system_prompt_block(self) -> str:
+        if not (self._core and self._primary):
+            return ""
+        if self._start_ctx is None:
+            try:
+                self._start_ctx = self._core.build_start_context(
+                    self._vault, getattr(self, "_cwd", ""), agent="hermes")
+            except Exception:  # fail open
+                self._start_ctx = ""
+        return self._start_ctx
+
+    # -- recall -------------------------------------------------------------
+    def prefetch(self, query: str, *, session_id: str = "") -> str:
+        if not (self._core and self._primary):
+            return ""
+        try:
+            return self._core.recall(self._vault, query)
+        except Exception:
+            return ""
+
+    # -- capture (non-blocking, raw/unreviewed only) -------------------------
+    def sync_turn(self, user_content: str, assistant_content: str, *,
+                  session_id: str = "", messages: Optional[list] = None, **_: Any) -> None:
+        if not (self._core and self._primary):
+            return
+        sid = session_id or self._session
+
+        def _work():
+            try:
+                self._core.capture(self._vault, "hermes", sid, self._project,
+                                   user_content or "", assistant_content or "", "turn")
+            except Exception:
+                pass
+
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=5.0)
+        self._thread = spawn_context_thread(_work, name="secondbrain-sync")
+        self._thread.start()
+
+    def on_session_end(self, messages: list) -> None:
+        if not (self._core and self._primary):
+            return
+        self._drain()  # finish queued turn captures first so the marker is last
+        try:
+            self._core.capture(self._vault, "hermes", self._session, self._project,
+                               kind="session_end")
+        except Exception:
+            pass
+
+    def on_session_switch(self, new_session_id: str, **kwargs) -> None:
+        self._session = new_session_id
+
+    def _drain(self) -> None:
+        t = self._thread
+        if t and t.is_alive():
+            t.join(timeout=5.0)
+
+    def shutdown(self) -> None:
+        # Capture is best-effort: a turn still running after 5s is dropped, not blocked on.
+        self._drain()
+
+    # -- tools ---------------------------------------------------------------
+    def get_tool_schemas(self) -> list:
+        return [
+            {"name": "secondbrain_search",
+             "description": "Search the user's curated notes (decisions, lessons, notes).",
+             "parameters": {"type": "object", "properties": {
+                 "query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+            {"name": "secondbrain_read",
+             "description": "Read one note by path or wiki key; returns content and its revision.",
+             "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                            "required": ["path"]}},
+            {"name": "secondbrain_remember",
+             "description": "Save a durable decision/lesson/note. Refused if a note with the same title or slug exists.",
+             "parameters": {"type": "object", "properties": {
+                 "type": {"type": "string", "enum": ["decision", "lesson", "note", "idea", "reference"]},
+                 "slug": {"type": "string"}, "title": {"type": "string"},
+                 "body": {"type": "string"}}, "required": ["type", "slug", "body"]}},
+        ]
+
+    def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
+        if not self._core:
+            return json.dumps({"error": "secondbrain vault not found"})
+        try:
+            if tool_name == "secondbrain_search":
+                import subprocess
+                proc = subprocess.run(
+                    ["bash", str(Path(self._vault) / "execution" / "search-fts.sh"), args["query"],
+                     "--format", "json", "--limit", str(int(args.get("limit", 5)))],
+                    capture_output=True, text=True, timeout=20,
+                    env={**os.environ, "SECOND_BRAIN_DIR": self._vault})
+                return proc.stdout if proc.returncode == 0 else json.dumps({"error": proc.stderr.strip()})
+            if tool_name == "secondbrain_read":
+                return json.dumps(self._store.read_note(self._vault, args["path"]))
+            if tool_name == "secondbrain_remember":
+                return json.dumps(self._store.create_note(
+                    self._vault, args["type"], args["slug"], title=args.get("title", ""),
+                    body=args["body"], actor="hermes", source="hermes-provider"))
+        except self._store.DuplicateError as exc:
+            return json.dumps({"error": str(exc), "candidates": exc.candidates})
+        except Exception as exc:
+            return json.dumps({"error": f"{type(exc).__name__}: {exc}"})
+        return json.dumps({"error": f"unknown tool {tool_name}"})
+
+    # -- config ----------------------------------------------------------------
+    def get_config_schema(self) -> list:
+        return [{"key": "vault", "description": "Path to the secondbrain vault checkout",
+                 "default": str(Path.home() / "secondbrain")}]
+
+    def save_config(self, values: dict, hermes_home: str) -> None:
+        (Path(hermes_home) / "secondbrain.json").write_text(
+            json.dumps({"vault": values.get("vault", "")}, indent=2))
+
+
+def register(ctx) -> None:
+    # A new instance per load, as the multiplexing contract requires.
+    ctx.register_memory_provider(SecondBrainProvider())

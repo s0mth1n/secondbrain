@@ -412,7 +412,7 @@ fi
 # verified it was applied consistently.
 echo "8c. Truth-State & Conflict Audit..."
 CF_RC=0
-CF_OUT=$("$PYTHON_BIN" "${VAULT_ROOT}/execution/conflicts.py" --vault "$VAULT_ROOT" 2>&1) || CF_RC=$?
+CF_OUT=$("$PYTHON_BIN" "${EXEC_DIR}/conflicts.py" --vault "$VAULT_ROOT" 2>&1) || CF_RC=$?
 if [[ $CF_RC -eq 2 ]]; then
     echo "$CF_OUT"
     HAS_ERRORS=1
@@ -448,7 +448,7 @@ else
     # aborts the script before GH_RC is ever assigned. Capture with `|| rc=$?`.
     # Without this the gate was a no-op: it printed nothing and still exited 0.
     GH_RC=0
-    GH_OUT=$("$GH_PY" "${VAULT_ROOT}/execution/graph-health.py" --null-model 3 2>&1) || GH_RC=$?
+    GH_OUT=$("$GH_PY" "${EXEC_DIR}/graph-health.py" --null-model 3 2>&1) || GH_RC=$?
     echo "$GH_OUT" | grep -E '^  \[(OK|WARN|FAIL)\]' | head -n 8
     if [[ $GH_RC -ne 0 ]]; then
         echo "   [FAIL] graph-health reported a FAIL-level structural finding:"

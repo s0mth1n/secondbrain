@@ -1,0 +1,6 @@
+name: secondbrain
+version: 0.1.0
+description: "Shared markdown second brain: startup context, per-turn recall, staged raw capture, search/read/remember tools."
+hooks:
+  - sync_turn
+  - on_session_end

@@ -1,0 +1,92 @@
+# Common harness integration
+
+One bridge, thin adapters. All behavior lives in `execution/harness.py`
+(`sb hook`, `sb harness`, `sb captures`). An adapter only (1) turns its
+harness's event payload into a canonical event and (2) prints the result in
+that harness's output format. A new harness is a new payload mapping, not a
+new memory system.
+
+MCP (`sb mcp`) and the CLI stay as the portable fallback. They give the model
+tools it may or may not call. Hooks run whether or not the model remembers to.
+
+## Canonical events
+
+| event | what the bridge does |
+|---|---|
+| `session_start` | returns bounded startup context: memory protocol, `context/user.md`, project context pack |
+| `prompt` | returns up to 3 recall hits from curated notes, once per distinct prompt per session |
+| `turn_end` | stages the exchange as a raw capture |
+| `session_end` | stages a closing marker |
+
+## Trust model: captures are not memory
+
+- Raw captures go to `.secondbrain/captures/*.jsonl`: local, gitignored, mode 0600, fields truncated to 4000 chars.
+- Redaction is best-effort pattern matching (GitHub/OpenAI-style/AWS/Google/Slack token shapes, `Bearer ...`, PEM private keys, `password|secret|token|api_key = value` pairs). It does NOT guarantee a secret never reaches disk: a secret in an unrecognised format is stored as typed. Over-long input is cut at whitespace before redaction so a token is not split into an unmatched fragment. If that is not acceptable, set `SB_CAPTURE=0`.
+- Growth is bounded by size caps (`max_capture_file_bytes` 5 MB per day, `max_captures_total_bytes` 50 MB). At a cap new captures are skipped and one line is written to `hook.log`.
+- Retention is manual. `retention_days` (default 30) is only the default for an explicit `sb captures prune`. Nothing deletes captures automatically.
+- `hook.log` records fixed messages and exception types only, never prompts, replies, note text or exception messages. It rotates at 200 KB (one `.1` file kept).
+- They are not indexed, not searched, not recalled, not in `sb context`.
+- `sb captures list|show` to review. `sb captures promote <id> <type> <slug>` is the only path into `brain/`, and it goes through `store.create_note` (lock, dedup, provenance `source=capture:<id>`). `sb captures discard <id>` and `sb captures prune` remove them.
+- Nothing in the bridge runs `git`. Nothing writes under `brain/` on its own.
+- Recalled and startup text is labelled reference data, not instructions.
+- Kill switches: `SB_HOOKS=0`, `SB_CAPTURE=0`, `SB_RECALL=0`, or `.secondbrain/harness.json` (`hooks`, `capture`, `recall`, `context_max_tokens`, `recall_limit`, `retention_days`, ...).
+- Hooks fail open: any error is logged to `.secondbrain/hook.log` and the harness gets an empty result.
+
+## Adapters
+
+| harness | mechanism | automatic startup context | automatic recall | automatic capture |
+|---|---|---|---|---|
+| Codex | `hooks.json` command hooks | SessionStart | UserPromptSubmit | Stop (assistant text included) |
+| Antigravity (EXPERIMENTAL) | plugin (`plugin.json`, `hooks.json`, `mcp_config.json`, rules, skill) | SessionStart | PreInvocation (deduped per prompt) | Stop (user prompt only: payload has no assistant text) |
+| Hermes | `MemoryProvider` directory plugin | `system_prompt_block` | `prefetch` | `sync_turn` (background thread), `on_session_end` |
+| anything else | pipe JSON to `sb hook --harness generic --event <canonical>` | yes if it has hooks | yes if it has hooks | yes if it has hooks |
+
+Commands (all local; `install` is a dry run unless `--apply`):
+
+```bash
+sb harness status                    # client on PATH, adapter files present, loaded_in_client=unknown, tested vs verified
+sb harness render codex --out DIR    # pure generation
+sb harness install codex [--apply]   # merges ~/.codex/hooks.json (backup, idempotent); then trust it in /hooks
+sb harness install antigravity --experimental [--apply]   # refused without --experimental ; ~/.gemini/config/plugins/secondbrain ; then agy plugin validate --strict
+sb harness install hermes [--apply]        # $HERMES_HOME/plugins/secondbrain ; then memory.provider: secondbrain
+```
+
+`status` reports files and PATH only. Files on disk do not mean the client loaded, enabled or
+trusted them (Codex needs a `/hooks` trust review, Antigravity may need the plugin enabled, Hermes
+needs `memory.provider` set), so `loaded_in_client` is always `unknown` and
+`verified_in_installed_client` is always `false`.
+
+A harness with command hooks but no adapter: map its payload fields with
+`sb hook --harness generic --event prompt --format text` (stdin JSON; keys
+`session_id|sessionId|conversationId`, `cwd|workspacePaths[0]`,
+`prompt|lastUserInput`, `last_assistant_message|assistant_message` are understood).
+
+`integrations/skills/secondbrain-memory/SKILL.md` is the same protocol as an
+Agent Skill (SKILL.md), the one format several harnesses load. It is bundled in
+the Antigravity plugin; installing it elsewhere is up to that harness's skill
+loader and is untested here.
+
+## Sources the adapters follow
+
+- Codex hooks: https://developers.openai.com/codex/hooks ; output schemas in https://github.com/openai/codex/tree/main/codex-rs/hooks/schema/generated
+- Antigravity: https://antigravity.google/docs/plugins/ , https://antigravity.google/docs/build-plugins/ , https://antigravity.google/docs/hooks/
+- Hermes: https://hermes-agent.nousresearch.com/docs/developer-guide/memory-provider-plugin and the ABC in https://github.com/NousResearch/hermes-agent/blob/main/agent/memory_provider.py
+
+## Tested vs not tested
+
+Tested (`tests/test_harness.py`, contract level):
+- payload normalization for Codex, Antigravity and generic payloads; Codex output keys against Codex's published output schemas.
+- Antigravity plugin layout against the documented structure, and the generated hook scripts end to end.
+- Hermes provider lifecycle against the real `MemoryProvider` ABC (set `HERMES_MEMORY_PROVIDER_PY`) and a stand-in ABC.
+- capture redaction, idempotency, 0600 mode, isolation from search/recall/context, promote/discard/prune, kill switches, fail-open, 6 concurrent hook processes, installer dry-run/merge/backup/idempotency.
+
+Also tested: capture boundaries (secret split at the truncation point, 1.6 MB input, size caps), `hook.log` content and rotation, no automatic deletion, background capture lifecycle in the Hermes provider (non-blocking `sync_turn`, drain on `on_session_end`/`shutdown`, failing capture never raises), `status` semantics, Antigravity opt-in gate, and `plugin.json` against Google's published schema (set `SB_AG_PLUGIN_SCHEMA`; hook output has no published schema).
+
+NOT verified: behavior inside an installed Codex, Antigravity or Hermes client, on a phone, or `agy plugin validate --strict`
+(the `agy` binary was not available). Open points:
+- Antigravity is EXPERIMENTAL. Google publishes a schema for `plugin.json` only; hook output shapes are not schema-published and the docs show two `SessionStart` shapes (`systemMessage` object on /docs/hooks/, `userMessage` string on /docs/build-plugins/). Default `--format antigravity` uses the first; `antigravity-user` emits the second (edit `scripts/session-start.sh`). The installer needs `--experimental`.
+- Hermes capture runs on a daemon thread and is best-effort: a turn still running after 5 s at shutdown is dropped.
+- Codex requires you to trust the hooks in `/hooks` before they run. Antigravity may require enabling the plugin.
+- Hooks improve recall; they do not guarantee the model uses what was injected.
+- The Stop hook in Antigravity cannot capture the assistant reply.
+- Locking is single machine, as before.

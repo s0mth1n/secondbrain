@@ -45,6 +45,18 @@ case "${1:-help}" in
         shift
         exec "$PYTHON_BIN" "${EXEC_DIR}/mcp_server.py" "$@"
         ;;
+    hook)
+        shift
+        exec "$PYTHON_BIN" "${EXEC_DIR}/harness.py" hook "$@"
+        ;;
+    harness)
+        shift
+        exec "$PYTHON_BIN" "${EXEC_DIR}/harness.py" harness "$@"
+        ;;
+    captures)
+        shift
+        exec "$PYTHON_BIN" "${EXEC_DIR}/harness.py" captures "$@"
+        ;;
     capture)
         shift
         "$PYTHON_BIN" "${EXEC_DIR}/store.py" capture "$@"
@@ -189,6 +201,9 @@ case "${1:-help}" in
         echo "  sb capture <type> <slug> [--body ...] [--force]         (Safe capture: dedup + lock + provenance)"
         echo "  sb update <path> --expected-revision H [--append ...]   (CAS update, safe across harnesses)"
         echo "  sb rev <path>                                           (Print a note's current revision)"
+        echo "  sb hook --harness <codex|antigravity|generic> [--event E]  (Common harness hook bridge: JSON on stdin)"
+        echo "  sb harness status|render|install                        (Adapter capability/state matrix, render, install (dry-run default))"
+        echo "  sb captures list|show|promote|discard|prune             (Review raw auto-captures; promote is explicit)"
         echo "  sb ingest <path-to-repo>                                (Ingest repo into context)"
         echo "  sb refresh <project-name | --all>                       (Regenerate AST repomaps)"
         echo "  sb verify [--list | <slug>]                             (Human verification triage)"

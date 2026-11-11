@@ -1,5 +1,7 @@
 # Harness Adapters: one memory vault, every agent
 
+> Automatic startup context, recall and capture through harness hooks/plugins: see docs/integrations.md.
+
 Second Brain exposes the vault over MCP (Model Context Protocol), so every
 harness that speaks MCP reads and writes the SAME memory store instead of a
 per-tool copy. The server is `execution/mcp_server.py`: stdio transport,
