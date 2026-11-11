@@ -11,7 +11,8 @@
 # This script writes two independent artifacts to ~/secondbrain-backups:
 #   *.bundle  - complete git history, all refs. Restorable with
 #               `git clone <bundle> <dir>` even if the working tree is gone.
-#   *.tar.gz  - full working-tree snapshot, for restoring uncommitted files.
+#   *.tar.gz  - selected working tree plus revisions/access history; see
+#               docs/backup-recovery.md for exclusions and restore steps.
 #
 # It is deliberately local and dependency-free: it needs no network, no
 # credentials, and no external service, so it cannot fail for reasons outside
@@ -27,13 +28,14 @@
 #   ./execution/backup-vault.sh --verify     # check the newest bundle is sane
 
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VAULT="${SECOND_BRAIN_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 BACKUP_DIR="${SECOND_BRAIN_BACKUP_DIR:-$HOME/secondbrain-backups}"
 KEEP="${KEEP:-14}"
-# Never snapshot these: regenerable or huge.
-EXCLUDES=(--exclude=.venv --exclude=.ruff_cache --exclude=__pycache__ --exclude=.secondbrain --exclude=.tmp)
+# The working archive excludes sidecar raw/config/checkpoints. The snapshot
+# helper separately preserves revisions/access_log through SQLite online backup.
 
 if [[ "${1:-}" == "--verify" ]]; then
     newest=$(ls -1t "$BACKUP_DIR"/*.bundle 2>/dev/null | head -1 || true)
@@ -51,26 +53,38 @@ if [[ "${1:-}" == "--verify" ]]; then
 fi
 
 mkdir -p "$BACKUP_DIR"
-STAMP=$(date +%Y%m%d-%H%M%S)
+STAMP=$(date +%Y%m%d-%H%M%S)-$$
 BUNDLE="$BACKUP_DIR/secondbrain-$STAMP.bundle"
 TARBALL="$BACKUP_DIR/secondbrain-$STAMP.tar.gz"
+
+STAGING=$(mktemp -d "$BACKUP_DIR/.snapshot-XXXXXXXX")
+trap 'rm -rf "$STAGING"' EXIT
+STAGED_BUNDLE="$STAGING/$(basename "$BUNDLE")"
+STAGED_TARBALL="$STAGING/$(basename "$TARBALL")"
 
 echo "[INFO] Backing up vault: $VAULT -> $BACKUP_DIR"
 
 # 1. Full git history (the authoritative record).
 if git -C "$VAULT" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$VAULT" bundle create "$BUNDLE" --all >/dev/null 2>&1
-    git -C "$VAULT" bundle verify "$BUNDLE" >/dev/null 2>&1 || {
+    git -C "$VAULT" bundle create "$STAGED_BUNDLE" --all >/dev/null 2>&1
+    git -C "$VAULT" bundle verify "$STAGED_BUNDLE" >/dev/null 2>&1 || {
         echo "[FAIL] Newly created bundle failed verification: $BUNDLE" >&2
         exit 1
     }
-    echo "[OK] Bundle:  $BUNDLE ($(du -h "$BUNDLE" | cut -f1))"
+
 else
     echo "[WARN] Not a git repository; skipping bundle." >&2
 fi
 
 # 2. Working-tree snapshot (captures uncommitted work).
-tar "${EXCLUDES[@]}" -czf "$TARBALL" -C "$VAULT" . 2>/dev/null
+python3 "$SCRIPT_DIR/backup-snapshot.py" "$VAULT" "$STAGED_TARBALL"
+# Publish only completed artifacts. Failure before this point leaves prior
+# backups untouched and removes all temporary output; rotation has not run.
+if [[ -f "$STAGED_BUNDLE" ]]; then
+    mv "$STAGED_BUNDLE" "$BUNDLE"
+    echo "[OK] Bundle:  $BUNDLE ($(du -h "$BUNDLE" | cut -f1))"
+fi
+mv "$STAGED_TARBALL" "$TARBALL"
 echo "[OK] Tarball: $TARBALL ($(du -h "$TARBALL" | cut -f1))"
 
 # 3. Optional off-box copy.
