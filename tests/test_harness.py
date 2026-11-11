@@ -206,6 +206,183 @@ class BridgeTests(VaultCase):
         self.assertEqual(self.h.prune_captures(str(self.vault), days=-1), [name])
 
 
+class StateIsolationTests(VaultCase):
+    def send(self, harness, event, sid="", prompt="", assistant="", turn_id=""):
+        return self.h.handle(self.h.normalize({"session_id": sid, "prompt": prompt,
+                            "last_assistant_message": assistant, "turn_id": turn_id},
+                            harness, event), str(self.vault))
+
+    def test_lossy_session_ids_do_not_share_fallback(self):
+        for first, second in (("project/a", "project_a"),
+                              ("prefix" * 20 + "a", "prefix" * 20 + "b")):
+            with self.subTest(first=first):
+                self.send("codex", "prompt", first, "first private prompt")
+                got = self.send("codex", "turn_end", second, assistant="second reply " + second)
+                record = self.h.find_capture(str(self.vault), got["captured"])
+                self.assertEqual(record["prompt"], "")
+                self.assertNotEqual(self.h._state_path(str(self.vault), first),
+                                    self.h._state_path(str(self.vault), second))
+
+    def test_harnesses_do_not_share_fallback_or_recall_dedup(self):
+        calls = []
+        self.h.recall = lambda vault, prompt, cfg=None: calls.append(prompt) or "reference"
+        self.send("codex", "prompt", "shared", "same question across harnesses")
+        self.send("generic", "prompt", "shared", "same question across harnesses")
+        self.assertEqual(len(calls), 2)
+        got = self.send("antigravity", "turn_end", "shared", assistant="third harness reply")
+        self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"], "")
+
+    def test_anonymous_events_never_reuse_a_prompt_fallback(self):
+        calls = []
+        self.h.recall = lambda vault, prompt, cfg=None: calls.append(prompt) or "reference"
+        self.send("codex", "prompt", prompt="anonymous private question")
+        self.send("codex", "prompt", prompt="anonymous private question")
+        self.assertEqual(len(calls), 2)  # no shared anonymous dedup bucket
+        got = self.send("codex", "turn_end", assistant="unrelated anonymous reply")
+        self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"], "")
+        got = self.send("generic", "turn_end", prompt="explicit same-event prompt",
+                        assistant="explicit same-event reply")
+        self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"],
+                         "explicit same-event prompt")
+        self.assertFalse(list((self.vault / ".secondbrain" / "hook-state").glob("*.json")))
+
+    def test_interleaved_codex_turns_use_exact_turn_identity(self):
+        self.send("codex", "prompt", "session", "question one", turn_id="turn-1")
+        self.send("codex", "prompt", "session", "question two", turn_id="turn-2")
+        for turn, expected in (("turn-1", "question one"), ("turn-2", "question two"),
+                               ("unknown-turn", ""), ("", "")):
+            with self.subTest(turn=turn):
+                got = self.send("codex", "turn_end", "session", assistant="answer " + turn,
+                                turn_id=turn)
+                self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"],
+                                 expected)
+
+    def test_legacy_unscoped_state_is_not_reused(self):
+        d = self.vault / ".secondbrain" / "hook-state"
+        d.mkdir(parents=True)
+        (d / "legacy.json").write_text(json.dumps({"last_prompt": "unsafe old fallback"}))
+        got = self.send("codex", "turn_end", "legacy", assistant="new reply")
+        self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"], "")
+
+
+    def test_turn_state_is_bounded_and_opt_out_scrubs_all_recent_fallbacks(self):
+        from unittest.mock import patch
+        for i in range(self.h.STATE_MAX_TURNS + 2):
+            self.send("codex", "prompt", "bounded", "private question " + str(i), turn_id=str(i))
+        state = self.h._load_state(str(self.vault), "bounded", "codex")
+        self.assertEqual(len(state["turns"]), self.h.STATE_MAX_TURNS)
+        got = self.send("codex", "turn_end", "bounded", assistant="old turn reply", turn_id="0")
+        self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"], "")
+        with patch.dict(os.environ, {"SB_CAPTURE": "0"}):
+            self.send("codex", "turn_end", "bounded", turn_id="last")
+        state = self.h._load_state(str(self.vault), "bounded", "codex")
+        self.assertNotIn("private question", json.dumps(state))
+        self.assertEqual(len(state["turns"]), self.h.STATE_MAX_TURNS)
+        self.assertTrue(all(v.get("last_prompt_hash") for v in state["turns"].values()))
+
+    def test_recall_dedup_is_per_turn_when_turn_id_exists(self):
+        calls = []
+        self.h.recall = lambda vault, prompt, cfg=None: calls.append(prompt) or "reference"
+        for turn in ("one", "one", "two"):
+            self.send("codex", "prompt", "repeat", "same useful question", turn_id=turn)
+        self.assertEqual(len(calls), 2)
+
+    def test_concurrent_prompt_processes_do_not_lose_turn_fallbacks(self):
+        # Slow writes amplify the read-modify-write race if the state lock is removed.
+        script = """import json,sys,time
+sys.path.insert(0, sys.argv[1])
+import harness
+save = harness._save_state
+def slow(*a, **k):
+    time.sleep(0.04)
+    return save(*a, **k)
+harness._save_state = slow
+harness.handle(harness.normalize(json.load(sys.stdin), 'codex', 'prompt'), sys.argv[2])
+"""
+        env = {**self.env, "SB_RECALL": "0"}
+        procs = [subprocess.Popen([sys.executable, "-c", script, str(EXEC), str(self.vault)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, env=env) for _ in range(6)]
+        for i, proc in enumerate(procs):
+            proc.stdin.write(json.dumps({"session_id": "parallel", "turn_id": str(i),
+                                         "prompt": "parallel question " + str(i)}))
+            proc.stdin.close()
+        for proc in procs:
+            self.assertEqual(proc.wait(timeout=15), 0, proc.stderr.read())
+        for i in range(6):
+            got = self.send("codex", "turn_end", "parallel", assistant="reply " + str(i),
+                            turn_id=str(i))
+            self.assertEqual(self.h.find_capture(str(self.vault), got["captured"])["prompt"],
+                             "parallel question " + str(i))
+
+
+class ConfigValidationTests(VaultCase):
+    def test_invalid_config_disables_integration_and_reports_status(self):
+        from unittest.mock import patch
+        d = self.vault / ".secondbrain"
+        d.mkdir()
+        cases = ('{', '[]', '{"hooks": "false"}', '{"capture": "false"}',
+                 '{"caputre": false}', '{"field_max_chars": -1}', '{"recall_limit": true}',
+                 '{"hooks": false, "hooks": true}', '{"hooks": false}' + ' ' * 65_536)
+        for raw in cases:
+            with self.subTest(raw=raw):
+                (d / "harness.json").write_text(raw)
+                before = {str(p): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
+                cfg = self.h.load_config(str(self.vault))
+                self.assertFalse(cfg["hooks"])
+                self.assertFalse(cfg["capture"])
+                self.assertFalse(cfg["recall"])
+                report = self.h.status(str(self.vault))["configuration"]
+                self.assertFalse(report["valid"])
+                self.assertTrue(report["error"])
+                self.h.handle(self.h.normalize({"session_id": "bad", "prompt": "private text"},
+                                              "codex", "prompt"), str(self.vault))
+                self.assertEqual(before, {str(p): p.read_bytes() for p in self.vault.rglob("*")
+                                         if p.is_file()})
+        (d / "harness.json").unlink()
+        for env in ({"SB_HOOKS": "FALSE"}, {"SB_HOOKS": "mistyped"}, {"SB_CAPTURE": "mistyped"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                cfg = self.h.load_config(str(self.vault))
+                self.assertFalse(cfg["hooks"])
+
+    def test_missing_config_keeps_defaults_and_valid_false_is_respected(self):
+        from unittest.mock import patch
+        cfg = self.h.load_config(str(self.vault))
+        self.assertTrue(cfg["hooks"])
+        self.assertTrue(self.h.status(str(self.vault))["configuration"]["valid"])
+        d = self.vault / ".secondbrain"
+        d.mkdir()
+        (d / "harness.json").write_text(json.dumps({"hooks": False, "capture": False}))
+        with patch.dict(os.environ, {"SB_HOOKS": "1", "SB_CAPTURE": "true"}):
+            cfg = self.h.load_config(str(self.vault))
+            self.assertFalse(cfg["hooks"])  # an env value cannot reenable a JSON opt-out
+            self.assertFalse(cfg["capture"])
+            self.assertTrue(self.h.status(str(self.vault))["configuration"]["valid"])
+
+    def test_invalid_config_cli_status_is_explicit_without_echoing_values(self):
+        d = self.vault / ".secondbrain"
+        d.mkdir()
+        (d / "harness.json").write_text('{"capture": "private_invalid_value"}')
+        proc = subprocess.run([SB, "harness", "status", "--json"], env=self.env,
+                              text=True, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 1)
+        report = json.loads(proc.stdout)
+        self.assertFalse(report["configuration"]["valid"])
+        self.assertIn("capture", report["configuration"]["error"])
+        self.assertNotIn("private_invalid_value", proc.stdout + proc.stderr)
+        proc = subprocess.run([SB, "harness", "status"], env=self.env,
+                              text=True, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("integration disabled", proc.stderr)
+        self.assertNotIn("private_invalid_value", proc.stdout + proc.stderr)
+
+    def test_unreadable_config_is_not_treated_as_missing(self):
+        d = self.vault / ".secondbrain" / "harness.json"
+        d.mkdir(parents=True)  # opening a directory raises OSError, also as root
+        self.assertFalse(self.h.load_config(str(self.vault))["hooks"])
+        self.assertFalse(self.h.status(str(self.vault))["configuration"]["valid"])
+
+
 class CaptureOptOutTests(VaultCase):
     def test_global_switch_also_blocks_direct_core_helpers(self):
         from unittest.mock import patch
@@ -252,10 +429,10 @@ class CaptureOptOutTests(VaultCase):
         raw = {"session_id": "switch", "prompt": "personal text not a shaped secret"}
         event = self.h.normalize(raw, "codex", "UserPromptSubmit")
         self.h.handle(event, str(self.vault))
-        self.assertEqual(self.h._load_state(str(self.vault), "switch")["last_prompt"], raw["prompt"])
+        self.assertEqual(self.h._load_state(str(self.vault), "switch", "codex")["last_prompt"], raw["prompt"])
         with patch.dict(os.environ, {"SB_CAPTURE": "0"}):
             self.h.handle(event, str(self.vault))  # unchanged hash must not skip scrubbing
-        state = self.h._load_state(str(self.vault), "switch")
+        state = self.h._load_state(str(self.vault), "switch", "codex")
         self.assertEqual(state.get("last_prompt", ""), "")
         self.assertIn("last_prompt_hash", state)
 
@@ -308,7 +485,7 @@ class BoundaryTests(VaultCase):
         for f in self.vault.rglob("*.json*"):
             if f.is_file():
                 self.assertNotIn(early, f.read_text(errors="replace"))
-        state = json.loads(next((self.vault / ".secondbrain" / "hook-state").glob("p1*.json")).read_text())
+        state = self.h._load_state(str(self.vault), "p1", "codex")
         self.assertLessEqual(len(state.get("last_prompt", "")), self.h.STATE_PROMPT_MAX)
 
     def test_huge_input_is_bounded(self):

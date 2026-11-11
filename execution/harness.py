@@ -129,21 +129,65 @@ def state_dir(vault):
     return os.path.join(vault, ".secondbrain")
 
 
+def _config_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate configuration key")
+        out[key] = value
+    return out
+
+
 def load_config(vault):
+    """Missing config uses defaults. Invalid existing config disables integration.
+
+    Never echo config values: an invalid file may contain private text. Errors
+    are surfaced by `sb harness status` without storing them in another file.
+    """
     cfg = dict(DEFAULTS)
     path = os.path.join(state_dir(vault), "harness.json")
+    error = ""
+    data = {}
     try:
         with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        if isinstance(data, dict):
-            for k in DEFAULTS:
-                if k in data and isinstance(data[k], type(DEFAULTS[k])):
-                    cfg[k] = data[k]
-    except (OSError, ValueError):
-        pass
+            text = f.read(65_537)
+        if len(text) > 65_536:
+            error = "harness.json exceeds the 65536-character limit"
+        else:
+            data = json.loads(text, object_pairs_hook=_config_object)
+    except FileNotFoundError:
+        if os.path.lexists(path):  # e.g. broken config symlink, not absent config
+            error = "harness.json cannot be read"
+    except OSError:
+        error = "harness.json cannot be read"
+    except (ValueError, RecursionError):
+        error = "harness.json is not valid JSON or contains duplicate keys"
+    if not error:
+        if not isinstance(data, dict):
+            error = "harness.json must contain a JSON object"
+        elif any(k not in DEFAULTS for k in data):
+            error = "harness.json contains an unknown option"
+        else:
+            for key, value in data.items():
+                # bool is a subclass of int, so isinstance is unsafe here.
+                if type(value) is not type(DEFAULTS[key]):
+                    error = "harness.json has an invalid value type for " + key
+                    break
+                if type(value) is int and value < 0:
+                    error = "harness.json requires a non-negative value for " + key
+                    break
+            if not error:
+                cfg.update(data)
     for env, key in (("SB_HOOKS", "hooks"), ("SB_CAPTURE", "capture"), ("SB_RECALL", "recall")):
-        if os.environ.get(env, "").strip() in ("0", "false", "off", "no"):
+        value = os.environ.get(env, "").strip().lower()
+        if value in ("0", "false", "off", "no"):
             cfg[key] = False
+        elif value not in ("", "1", "true", "on", "yes"):
+            error = error or (env + " must be 0/1, false/true, off/on, or no/yes")
+        # Environment variables can disable, but cannot undo a JSON opt-out.
+    if error:
+        cfg.update({"hooks": False, "capture": False, "recall": False})
+    cfg["config_error"] = error
     return cfg
 
 
@@ -194,6 +238,7 @@ def normalize(raw, harness="generic", event=None):
         "event": canonical,
         "native_event": str(name),
         "session_id": str(pick("session_id", "sessionId", "conversationId", default="")),
+        "turn_id": str(pick("turn_id", "turnId", default="")),
         "cwd": str(cwd),
         "prompt": str(pick("prompt", "lastUserInput", "user_prompt", "user_message")),
         "assistant": str(pick("last_assistant_message", "assistant_message", "assistant")),
@@ -263,25 +308,29 @@ def _lock(vault, name):
 
 # -------------------------------------------------------- session state -----
 
-def _state_path(vault, session_id):
-    sid = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "nosession")[:80]
-    return os.path.join(state_dir(vault), "hook-state", f"{sid}.json")
+def _state_path(vault, session_id, harness="generic"):
+    # Full identities, not lossy punctuation replacement or an 80-char prefix.
+    # The namespace also keeps different clients' session IDs independent.
+    identity = json.dumps([harness, session_id], ensure_ascii=False).encode("utf-8")
+    key = hashlib.sha256(identity).hexdigest()
+    return os.path.join(state_dir(vault), "hook-state", f"v2-{key}.json")
 
 
 STATE_PROMPT_MAX = 2000
+STATE_MAX_TURNS = 8  # bounded in-flight/recent turn fallbacks per session
 
 
-def _load_state(vault, session_id):
+def _load_state(vault, session_id, harness="generic"):
     try:
-        with open(_state_path(vault, session_id), encoding="utf-8") as f:
+        with open(_state_path(vault, session_id, harness), encoding="utf-8") as f:
             data = json.load(f)
             return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def _save_state(vault, session_id, state):
-    path = _state_path(vault, session_id)
+def _save_state(vault, session_id, state, harness="generic"):
+    path = _state_path(vault, session_id, harness)
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     # mkstemp is exclusive and 0600 regardless of umask. Replacing also fixes
@@ -536,36 +585,65 @@ def handle(env, vault=None):
     project = project_name(env["cwd"]) if env["cwd"] else "secondbrain"
     ev = env["event"]
 
-    if not cfg["capture"]:
-        # Capture opt-out also covers the prompt fallback, not only JSONL turns.
-        # Clear this session's older fallback on the next event, even if the
-        # prompt hash is unchanged. Prior capture files are not deleted here.
-        st = _load_state(vault, sid)
-        if st.get("last_prompt"):
-            st["last_prompt"] = ""
-            _save_state(vault, sid, st)
+    harness = env["harness"]
+    turn_id = env.get("turn_id", "")
+    turn_key = hashlib.sha256(turn_id.encode()).hexdigest() if turn_id else ""
+    prompt = env["prompt"]
+    should_recall = ev == "prompt" and bool(prompt)
+    fallback = ""
+
+    # Anonymous events cannot safely share a fallback or a dedup bucket.
+    # Keep the lock over the read-modify-write only, never over recall/context
+    # subprocesses. Independent hook processes must not lose each other's turns.
+    if sid:
+        with _lock(vault, "hook-state.lock"):
+            st = _load_state(vault, sid, harness)
+            turns = st.get("turns", {})
+            turns = turns if isinstance(turns, dict) else {}
+            changed = False
+            if not cfg["capture"]:
+                if st.get("last_prompt"):
+                    st["last_prompt"] = ""
+                    changed = True
+                for item in turns.values():
+                    if isinstance(item, dict) and item.get("last_prompt"):
+                        item["last_prompt"] = ""
+                        changed = True
+            if ev == "session_start":
+                st.update({"started": time.time(), "last_prompt": "", "last_prompt_hash": "",
+                           "turns": {}})
+                turns = {}
+                changed = True
+            elif should_recall:
+                item = turns.get(turn_key, {}) if turn_key else st
+                item = item if isinstance(item, dict) else {}
+                h = hashlib.sha256(prompt.encode()).hexdigest()[:16]
+                should_recall = item.get("last_prompt_hash") != h
+                if should_recall:
+                    safe = (_clip(redact(_safe_head(prompt, STATE_PROMPT_MAX)), STATE_PROMPT_MAX)
+                            if cfg["capture"] else "")
+                    item.update({"last_prompt": safe, "last_prompt_hash": h})
+                    if turn_key:
+                        turns.pop(turn_key, None)
+                        turns[turn_key] = item
+                        while len(turns) > STATE_MAX_TURNS:
+                            del turns[next(iter(turns))]
+                        st["turns"] = turns
+                    changed = True
+            item = turns.get(turn_key, {}) if turn_key else st
+            if isinstance(item, dict):
+                fallback = item.get("last_prompt", "") if cfg["capture"] else ""
+            if changed:
+                _save_state(vault, sid, st, harness)
+            if ev == "session_start":
+                _prune_state(vault)
 
     if ev == "session_start":
-        result["context"] = build_start_context(vault, env["cwd"], cfg, agent=env["harness"])
-        st = _load_state(vault, sid)
-        st.update({"started": time.time(), "last_prompt": "", "last_prompt_hash": ""})
-        _save_state(vault, sid, st)
-        _prune_state(vault)
-    elif ev == "prompt":
-        prompt = env["prompt"]
-        st = _load_state(vault, sid)
-        h = hashlib.sha256(prompt.encode()).hexdigest()[:16]
-        if prompt and st.get("last_prompt_hash") != h:   # once per distinct prompt
-            # Never persist raw prompt text: state keeps only a bounded, redacted
-            # fallback (used if the turn-end payload lacks the prompt).
-            safe = (_clip(redact(_safe_head(prompt, STATE_PROMPT_MAX)), STATE_PROMPT_MAX)
-                    if cfg["capture"] else "")
-            st.update({"last_prompt": safe, "last_prompt_hash": h, "turn_assistant": ""})
-            _save_state(vault, sid, st)
-            result["context"] = recall(vault, prompt, cfg)
+        result["context"] = build_start_context(vault, env["cwd"], cfg, agent=harness)
+    elif ev == "prompt" and should_recall:
+        result["context"] = recall(vault, prompt, cfg)
     elif ev == "turn_end":
-        st = _load_state(vault, sid)
-        prompt = env["prompt"] or st.get("last_prompt", "")
+        prompt = env["prompt"] or fallback
         result["captured"] = capture(vault, env["harness"], sid, project, prompt,
                                      env["assistant"], "turn", cfg)
     elif ev == "session_end":
@@ -814,7 +892,12 @@ def status(vault=None):
                      "contract_tested": True,
                      "verified_in_installed_client": False,
                      "mechanism": spec["mechanism"], "notes": spec["notes"]})
-    return {"vault": vault, "harnesses": rows}
+    cfg = load_config(vault)
+    return {"vault": vault, "harnesses": rows,
+            "configuration": {"valid": not bool(cfg["config_error"]),
+                              "error": cfg["config_error"] or None,
+                              "hooks_enabled": cfg["hooks"], "capture_enabled": cfg["capture"],
+                              "recall_enabled": cfg["recall"]}}
 
 
 def install(name, vault=None, apply=False, target=None, experimental=False):
@@ -889,13 +972,18 @@ def main(argv=None):
         if a.json:
             print(json.dumps(s, indent=2))
         else:
+            c = s["configuration"]
+            print(f"configuration_valid={c['valid']} hooks_enabled={c['hooks_enabled']} "
+                  f"capture_enabled={c['capture_enabled']} recall_enabled={c['recall_enabled']}")
+            if c["error"]:
+                print("configuration error: " + c["error"] + "; integration disabled", file=sys.stderr)
             for r in s["harnesses"]:
                 print(f"{r['harness']:12} client_on_path={r['client_on_path']} "
                       f"adapter_files_present={r['adapter_files_present']} loaded_in_client={r['loaded_in_client']} "
                       f"contract_tested={r['contract_tested']} verified_in_installed_client={r['verified_in_installed_client']}")
                 print(f"{'':12} {r['maturity']}")
                 print(f"{'':12} {r['mechanism']}")
-        return 0
+        return 0 if s["configuration"]["valid"] else 1
     if cmd == "render":
         ap.add_argument("harness")
         ap.add_argument("--out", required=True)

@@ -14,7 +14,7 @@ tools it may or may not call. Hooks run whether or not the model remembers to.
 | event | what the bridge does |
 |---|---|
 | `session_start` | returns bounded startup context: memory protocol, `context/user.md`, project context pack |
-| `prompt` | returns up to 3 recall hits from curated notes, once per distinct prompt per session |
+| `prompt` | returns up to 3 recall hits from curated notes, deduped per turn when a turn ID exists, otherwise per session |
 | `turn_end` | stages the exchange as a raw capture |
 | `session_end` | stages a closing marker |
 
@@ -34,6 +34,18 @@ tools it may or may not call. Hooks run whether or not the model remembers to.
 - `SB_CAPTURE=0` (or `capture: false` in `harness.json`) also disables the on-disk prompt fallback. The next event clears that session's old fallback, even when the prompt is unchanged. Recall can still use the prompt in memory; only its hash is kept for deduplication. This is not an erasure command: prior capture files and other sessions' old state are not deleted. `SB_HOOKS=0` does no state cleanup because it disables the bridge entirely.
 - Hook-state files are atomically replaced with mode 0600, including files made by older versions with wider permissions. State in inactive sessions is not rewritten until they are used again.
 - Hooks fail open: any error is logged to `.secondbrain/hook.log` and the harness gets an empty result.
+
+## Configuration safety and state identity
+
+`harness.json` is optional: an absent file uses the defaults above. An existing invalid file disables the hook/provider integration, rather than silently enabling it. It must be a JSON object containing only the options in `execution/harness.py`'s `DEFAULTS`; booleans must be JSON `true`/`false`, not strings, and numeric options must be non-negative JSON integers. Unknown options, duplicate keys, unreadable files and files longer than 65536 characters are invalid. `sb harness status [--json]` reports effective switches and a fixed error reason, and exits 1 for invalid configuration. It never echoes invalid values. Fix/remove the invalid file to restore the intended settings. No state or captures are written while invalid.
+
+The environment switches accept `0/false/off/no` case-insensitively. `1/true/on/yes` leaves the JSON/default choice unchanged, so an environment value cannot reenable a JSON opt-out. An unrecognised nonempty switch value also disables the integration and appears in status diagnostics.
+
+Session state uses a SHA-256 filename derived from the full `(harness, session_id)` tuple. Punctuation replacement, long-prefix truncation and a shared anonymous bucket are not used. Events without a session ID can recall, and can capture text explicitly present in that same event, but never save or reuse a prompt fallback across events.
+
+Codex supplies `turn_id` on prompt and Stop events. The bridge keeps up to eight bounded, redacted recent turn fallbacks per session, keyed by a hash of the exact turn ID. Interleaved turn replies only use their matching prompt. Missing, unknown or evicted turn identities yield no inferred prompt rather than another turn's prompt. With no turn ID, the sequential session fallback remains available; overlapping turns cannot be disambiguated without an upstream identity. The generic adapter accepts explicit `turn_id` or `turnId`; it does not guess a turn from an Antigravity invocation counter.
+
+Read-modify-write of state is locked across local hook processes. Recall/context subprocesses run outside that lock. Capture opt-out scrubs all recent turn fallbacks in the active session. Older unnamespaced state files are intentionally not reused, because their identities may have collided. They remain subject to the existing 14-day state cleanup at session start; this upgrade is not historical erasure. State is atomic, not crash-durable, and locking is still single-machine.
 
 ## Adapters
 
