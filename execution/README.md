@@ -33,7 +33,7 @@ Makefile                    # If appropriate
 | `indexer.py` | Python | High-performance SQLite FTS5 indexer, canonical edge resolver, and memory plane classifier |
 | `context.py` | Python | Bounded agent prompt context synthesis with token budgets and baton injection |
 | `lineage.py` | Python | Decision genealogy tracer with ASCII tree and Mermaid flowchart rendering |
-| `distill.py` | Python | Intelligent knowledge distillation from raw logs/reports into OKF v0.2 notes |
+| `distill.py` | Python | Read-only, exact source excerpt preview for review; no inference, note writes or auto-commit |
 | `relay_sync.py` | Python | Multi-agent baton aggregator compiling `relay/batons/` into `relay/STATE.md` |
 | `relay.sh` | Bash | Agent session baton pass, handoff logging, and git commit helper |
 | `write_concept.sh` | Bash/Python | Validates OKF v0.2 frontmatter, writes concept, auto-commits, and updates FTS |

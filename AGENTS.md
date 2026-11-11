@@ -72,7 +72,7 @@ The user should never have to manually run execution scripts in the terminal. Wh
 | **"Load context for `<project>`"** or **"Switch to `<project>`"** | Run `sb context <project> --agent <name>` (or `sb capsule <project>`) to load bounded working context and AST repomap. |
 | **"Save session"**, **"Wrap up"**, or **"Handoff"** | Update baton via `sb handoff` or `sb relay stamp`, run `sb validate`, and commit state. |
 | **"Trace decision `<slug>`"** or **"Decision lineage"** | Run `sb lineage <slug> --tree` to visualize decision evolution and supersessions. |
-| **"Distill this report/log `<path>`"** | Run `sb distill <path> --category <lesson|decision|concept>` to extract OKF v0.2 knowledge. |
+| **"Distill this report/log `<path>`"** | Run `sb distill <path> --category <lesson|decision|concept>` for a read-only, unreviewed source excerpt. It does not extract facts, write notes or commit; review and rewrite before a separate explicit curated write. |
 | **"Catch up"**, **"Where were we?"**, or **"Status"** | Run `sb status`, inspect recent `git log`, and report the active state to the user. |
 | **"Search memory for `<query>`"** | Run `sb search "<query>"` and cite relevant notes. |
 | **"Health check"** or **"Validate brain"** | Run `sb validate` and report passing/failing checks. |
@@ -118,8 +118,8 @@ These are run deliberately, never as part of the normal write path. All of them 
 9. **Use wikilinks only where an actual relationship exists.**
 10. **Keep notes concise and information-dense.**
 11. **Never load the entire brain into context.** Use `context-pack.sh` for bounded retrieval.
-12. **Important changes must be committed to Git.** (`write_concept.sh`, `new-note.sh`, and `relay.sh stamp` auto-commit atomically; `secondbrain-autocommit.timer` periodically auto-commits any remaining changes every 10 minutes).
-13. **Agents must NEVER write directly to `brain/`.** The sanctioned creation path is `sb note <category> <slug>` — with `sb learn <slug>` as its shorthand — and both of those route to `execution/new-note.sh`; `sb distill <file>` is the other sanctioned writer. Direct ad-hoc writes to `brain/` are forbidden because they bypass the OKF v0.2 frontmatter validation, provenance tracking, FTS indexing, and atomic Git commit that those paths enforce. `execution/write_concept.sh` is the write boundary underneath `sb distill` — it has no `sb` verb of its own — and is retained for that path.
+12. **Commit important changes deliberately.** Legacy `write_concept.sh`, `new-note.sh`, and `relay.sh stamp` have auto-commit behavior, but a note write and Git commit are not one atomic transaction. `sb capture` / `memory_capture` and assertion writes do not commit. `sb distill` never writes, stages or commits. Do not assume a periodic auto-commit service is installed or active.
+13. **Do not write directly to `brain/`.** Use a reviewed creation operation such as `sb capture` / `memory_capture`, or the legacy `sb note <category> <slug>` / `sb learn <slug>` paths with their documented behavior and limits. `sb distill <file>` is preview-only, not a sanctioned writer or an extraction model. Its old implicit write/auto-commit behavior was removed; `--write` fails closed. Do not save its unreviewed draft wrapper as a curated note. See [`docs/distillation.md`](docs/distillation.md) for migration. General `execution/write_concept.sh` remains a separate legacy helper; distill no longer calls it. Source-backed structured claims use the separate reviewed assertion/evidence workflow in [`docs/assertions.md`](docs/assertions.md).
 14. **Bidirectional Graph & Project Linking**: Never create isolated island notes. Every newly created note must include a `## Related Knowledge` section with at least one contextual body `[[wikilink]]` linking it to related concepts or its project capsule (`context/projects/<project>.md`). When authoring a note for a project, register it under `files:` in `context/projects/<project>.yaml`.
 
 ---
