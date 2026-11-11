@@ -43,3 +43,16 @@ capture API, never a full-conversation or secret-freedom certificate. New v2 IDs
 bind retained text plus stable counts, not discarded tails. Legacy reads retain
 unknown local loss, no backfill. Update capture and selected-read code together;
 old strict readers refuse new fields until updated. See docs/integrations.md.
+
+
+Plugin v0.2.4 fixes actual Hermes registration order: MemoryManager snapshots
+provider routing names before initialize(). Read-only schema discovery now
+checks the active profile/vault hooks configuration and loads the tool contracts
+without starting a session, writing files or enabling tool execution. All 12
+routing names register before primary/nonprimary context is known. Actual calls
+still refuse before initialization; post-initialize global hooks and nonprimary
+mutation discovery/dispatch gates remain in force. Disabled registration has no
+routes; reenable and restart the host to rebuild its snapshot. Re-render/restart
+deliberately, no automatic live update. This is routing compatibility, not a
+semantic memory-learning fix. The separate experimental guidance candidate is
+not included.

@@ -318,3 +318,24 @@ and selected review together; old copied clients may refuse new records until
 updated. Current review accepts exactly legacy fields or legacy fields plus
 validated metadata; legacy local loss remains explicitly unknown. Native plugin
 v0.2.3 includes the updated skill by deliberate re-render only, no live install.
+
+
+### Hermes pre-initialize routing snapshot
+
+An actual isolated Hermes run at public commit
+`34ce08bb7728c359450fa599b9910deb0d083b1a` found b290 provider discovery/activation
+successful but search/read calls returned `Unknown tool`. Its MemoryManager
+registers names from get_tool_schemas BEFORE initialize(), so the previous
+initialization-dependent global gate registered zero routes, then advertised
+12 schemas later. A scripted final answer did not establish tool success.
+
+Plugin v0.2.4 performs read-only pre-initialize schema discovery against the
+active profile. No session/vault execution authority or filesystem write follows
+from discovery. Actual calls before initialization refuse; after initialization
+current global hooks gating and nonprimary mutation hiding/refusal still apply.
+The host registration snapshot contains all names before agent_context is known;
+this is not permission for nonprimary writes. If hooks are disabled at initial
+registration, enabling later requires host restart to rebuild routes. No host
+source modification, change to stored notes or semantic guidance candidate is
+included. Actual local scripted-model protocol checks demonstrate application
+routing and turn sync, not model decision quality or user-device installation.

@@ -37,7 +37,7 @@ class HermesAssertionTests(fixture.VaultCase):
         self.assertIn('source_path', next(s for s in self.provider.get_tool_schemas() if s['name']=='secondbrain_assertion_evidence')['parameters']['properties'])
         bundle = Path(self.tmp.name) / 'hermes_plugin'
         self.assertEqual((bundle/'skills/secondbrain-memory/SKILL.md').read_bytes(), (fixture.REPO_ROOT/'integrations/skills/secondbrain-memory/SKILL.md').read_bytes())
-        self.assertIn('version: 0.2.3', (bundle/'plugin.yaml').read_text())
+        self.assertIn('version: 0.2.4', (bundle/'plugin.yaml').read_text())
         with patch.object(self.provider._core, 'build_start_context', return_value='context'):
             start = self.provider.system_prompt_block()
         self.assertIn(str(bundle/'skills/secondbrain-memory/SKILL.md'),start)
@@ -149,3 +149,39 @@ assert "store" not in sys.modules
 '''
         p=subprocess.run([sys.executable,'-c',script,str(fixture.EXEC/'assertion_tools.py')],capture_output=True,text=True)
         self.assertEqual(p.returncode,0,p.stderr)
+
+
+    def test_preinitialize_registration_snapshot_routes_after_initialize(self):
+        # Actual owning MemoryManager.add_provider snapshots names before init.
+        # This reproduces its ordering without pretending to run the host here.
+        provider=self.plugin.SecondBrainProvider()
+        before={str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+        registered={s['name']:provider for s in provider.get_tool_schemas()}
+        self.assertEqual(len(registered),12)
+        self.assertIsNone(provider._core)
+        self.assertEqual(provider._vault,'')
+        self.assertEqual(provider._session,'')
+        self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
+        self.assertIn('vault not found',json.loads(provider.handle_tool_call('secondbrain_read',{'path':'brain/notes/source.md'}))['error'])
+        provider.initialize('actual-order',cwd=str(self.vault),agent_context='primary')
+        result=json.loads(registered['secondbrain_read'].handle_tool_call('secondbrain_read',{'path':'brain/notes/source.md'}))
+        self.assertIn('Runtime is Rust.',result['content'])
+        provider.initialize('nonprimary',agent_context='subagent')
+        for name,args in [('secondbrain_assertion_subject',{'payload':{'label':'No write'},'request_id':'no-write'}),('secondbrain_capture_review_promote',{})]:
+            self.assertNotIn(name,{s['name'] for s in provider.get_tool_schemas()})
+            self.assertIn('primary',json.loads(registered[name].handle_tool_call(name,args))['error'])
+
+    def test_preinitialize_global_disable_and_missing_vault_no_mutation(self):
+        provider=self.plugin.SecondBrainProvider()
+        before={str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+        with patch.dict(os.environ,{'SB_HOOKS':'0'}):
+            self.assertEqual(provider.get_tool_schemas(),[])
+        self.assertIsNone(provider._core)
+        self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
+        (self.vault/'.secondbrain').mkdir(exist_ok=True)
+        (self.vault/'.secondbrain/harness.json').write_text('{"hooks":false}')
+        self.assertEqual(provider.get_tool_schemas(),[])
+        (self.vault/'.secondbrain/harness.json').write_text('{bad')
+        self.assertEqual(provider.get_tool_schemas(),[])
+        with patch.object(self.plugin,'_find_vault',return_value=''):
+            self.assertEqual(provider.get_tool_schemas(),[])

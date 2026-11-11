@@ -104,17 +104,37 @@ class SecondBrainProvider(MemoryProvider):
         self._cwd = cwd
         if self._vault:
             self._core, self._store = _load_core(self._vault)
-            # Load the shared, host-neutral contract, never import mcp_server
-            # (whose global VAULT/default actor belong to a different host).
-            path = Path(self._vault) / "execution" / "assertion_tools.py"
-            spec = importlib.util.spec_from_file_location("secondbrain_assertion_tools", path)
-            self._assertion_tools = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(self._assertion_tools)
-            path = Path(self._vault) / "execution" / "capture_review.py"
-            spec = importlib.util.spec_from_file_location("secondbrain_capture_review", path)
-            self._capture_review = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(self._capture_review)
+            self._load_tool_contracts(self._vault)
             self._project = self._core.project_name(cwd) if cwd else "secondbrain"
+
+    def _load_tool_contracts(self, vault):
+        # No MCP globals, session initialization, writes or authority changes.
+        for filename, attribute in (("assertion_tools", "_assertion_tools"),
+                                    ("capture_review", "_capture_review")):
+            path = Path(vault) / "execution" / (filename + ".py")
+            spec = importlib.util.spec_from_file_location("secondbrain_" + filename, path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            setattr(self, attribute, module)
+
+    def _discovery_enabled(self):
+        # Hermes registers routing names BEFORE initialize(). Discover schemas
+        # against the active profile without binding a session or enabling calls.
+        if self._core:
+            return self._hooks_enabled()
+        try:
+            from hermes_constants import get_hermes_home
+            home = str(get_hermes_home())
+        except ImportError:
+            home = os.environ.get("HERMES_HOME", "")
+        vault = _find_vault(home)
+        if not vault:
+            return False
+        core, _ = _load_core(vault)
+        if not core.load_config(vault)["hooks"]:
+            return False
+        self._load_tool_contracts(vault)
+        return True
 
     def _hooks_enabled(self) -> bool:
         # Recheck on each entry, including cached context and tools: the global
@@ -246,7 +266,7 @@ class SecondBrainProvider(MemoryProvider):
 
     # -- tools ---------------------------------------------------------------
     def get_tool_schemas(self) -> list:
-        if not self._hooks_enabled():
+        if not self._discovery_enabled():
             return []
         schemas = [
             {"name": "secondbrain_search",
