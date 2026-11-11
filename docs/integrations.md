@@ -339,3 +339,12 @@ registration, enabling later requires host restart to rebuild routes. No host
 source modification, change to stored notes or semantic guidance candidate is
 included. Actual local scripted-model protocol checks demonstrate application
 routing and turn sync, not model decision quality or user-device installation.
+
+
+The routing fix intentionally tightens legacy native `secondbrain_remember`:
+it writes a canonical searchable note, not a quarantined capture, so it is now
+hidden and refused in every explicitly nonprimary/null/unknown agent_context.
+Pre-init registered names and stale offered tools cannot bypass the dispatch
+gate. Primary create/dedup behavior is unchanged. This closes a legacy gap that
+the prior automatic sync-only tests did not cover; do not claim earlier versions
+blocked all nonprimary mutations. MCP and manual CLI behavior is unchanged.

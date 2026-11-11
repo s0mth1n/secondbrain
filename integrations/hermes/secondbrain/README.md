@@ -56,3 +56,12 @@ routes; reenable and restart the host to rebuild its snapshot. Re-render/restart
 deliberately, no automatic live update. This is routing compatibility, not a
 semantic memory-learning fix. The separate experimental guidance candidate is
 not included.
+
+
+The routing fix intentionally tightens legacy native `secondbrain_remember`:
+it writes a canonical searchable note, not a quarantined capture, so it is now
+hidden and refused in every explicitly nonprimary/null/unknown agent_context.
+Pre-init registered names and stale offered tools cannot bypass the dispatch
+gate. Primary create/dedup behavior is unchanged. This closes a legacy gap that
+the prior automatic sync-only tests did not cover; do not claim earlier versions
+blocked all nonprimary mutations. MCP and manual CLI behavior is unchanged.

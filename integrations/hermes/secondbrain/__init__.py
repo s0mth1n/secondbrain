@@ -290,6 +290,8 @@ class SecondBrainProvider(MemoryProvider):
                  "slug": {"type": "string"}, "title": {"type": "string"},
                  "body": {"type": "string"}}, "required": ["type", "slug", "body"]}},
         ]
+        if not self._primary:
+            schemas = [tool for tool in schemas if tool['name'] != 'secondbrain_remember']
         for tool in self._assertion_tools.tool_schemas(prefix="secondbrain_"):
             if not self._primary and tool["name"] in {
                     "secondbrain_assertion_subject", "secondbrain_assertion_put", "secondbrain_assertion_retract"}:
@@ -347,6 +349,8 @@ class SecondBrainProvider(MemoryProvider):
             if tool_name == "secondbrain_read":
                 return json.dumps(self._store.read_note(self._vault, args["path"]))
             if tool_name == "secondbrain_remember":
+                if not self._primary:
+                    return json.dumps({'error': 'remember canonical writes require primary agent_context'})
                 return json.dumps(self._store.create_note(
                     self._vault, args["type"], args["slug"], title=args.get("title", ""),
                     body=args["body"], actor="hermes", source="hermes-provider"))

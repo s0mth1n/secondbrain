@@ -94,7 +94,7 @@ class HermesAssertionTests(fixture.VaultCase):
                 self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
 
     def test_owning_context_contract_mutation_gate(self):
-        mutation_names = {'assertion_subject','assertion_put','assertion_retract'}
+        mutation_names = {'assertion_subject','assertion_put','assertion_retract','capture_review_promote','remember'}
         # Owning API agent_context is optional: omission preserves primary.
         # Explicit null/unknown values are not primary and must fail closed.
         for context in ('subagent','cron','flush','unknown',None,'',False):
@@ -107,7 +107,7 @@ class HermesAssertionTests(fixture.VaultCase):
                 before={str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
                 for name in mutation_names:
                     result=json.loads(provider.handle_tool_call('secondbrain_'+name,{}))
-                    self.assertIn('require primary',result['error'])
+                    self.assertIn('primary agent_context',result['error'])
                 self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
                 read=json.loads(provider.handle_tool_call('secondbrain_read',{'path':'brain/notes/source.md'}))
                 evidence=json.loads(provider.handle_tool_call('secondbrain_assertion_evidence',{'source_path':read['path'],'quote':'Runtime is Rust.','expected_revision':read['revision']}))
@@ -167,7 +167,7 @@ assert "store" not in sys.modules
         result=json.loads(registered['secondbrain_read'].handle_tool_call('secondbrain_read',{'path':'brain/notes/source.md'}))
         self.assertIn('Runtime is Rust.',result['content'])
         provider.initialize('nonprimary',agent_context='subagent')
-        for name,args in [('secondbrain_assertion_subject',{'payload':{'label':'No write'},'request_id':'no-write'}),('secondbrain_capture_review_promote',{})]:
+        for name,args in [('secondbrain_assertion_subject',{'payload':{'label':'No write'},'request_id':'no-write'}),('secondbrain_capture_review_promote',{}),('secondbrain_remember',{'type':'note','slug':'forbidden','body':'No canonical write'})]:
             self.assertNotIn(name,{s['name'] for s in provider.get_tool_schemas()})
             self.assertIn('primary',json.loads(registered[name].handle_tool_call(name,args))['error'])
 
@@ -185,3 +185,21 @@ assert "store" not in sys.modules
         self.assertEqual(provider.get_tool_schemas(),[])
         with patch.object(self.plugin,'_find_vault',return_value=''):
             self.assertEqual(provider.get_tool_schemas(),[])
+
+
+    def test_remember_primary_create_dedup_and_all_other_contexts_no_write(self):
+        args={'type':'note','slug':'primary-durable','title':'Primary durable','body':'Synthetic primary-only canonical note'}
+        before={str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+        for context in ('subagent','cron','flush','unknown',None,'',False):
+            provider=self.plugin.SecondBrainProvider()
+            registered={s['name'] for s in provider.get_tool_schemas()}
+            self.assertIn('secondbrain_remember',registered)
+            self.assertIn('vault not found',json.loads(provider.handle_tool_call('secondbrain_remember',args))['error'])
+            provider.initialize('nonprimary',agent_context=context)
+            self.assertNotIn('secondbrain_remember',{s['name'] for s in provider.get_tool_schemas()})
+            self.assertIn('primary',json.loads(provider.handle_tool_call('secondbrain_remember',args))['error'])
+        self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
+        saved=self.call('remember',args)
+        self.assertTrue((self.vault/saved['path']).is_file())
+        self.assertIn('error',self.call('remember',args))
+        self.assertEqual(len(list((self.vault/'brain/notes').glob('*primary-durable.md'))),1)
