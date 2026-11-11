@@ -433,6 +433,56 @@ class RolloutCase(unittest.TestCase):
         self.assertFalse(marks[0]["evidence"]["complete"])
         self.assertIn("torn final line dropped", marks[0]["evidence"]["notes"])
 
+    def test_hook_partial_then_repaired_updates_status_append_only(self):
+        # Integration-owner repro: same selected messages, first parse torn
+        # (complete:false), the repaired line is an excluded event_msg, so the
+        # second parse selects the same messages with complete:true. The
+        # archive must gain an append-only status observation, keep one
+        # marker, and report the latest status as complete.
+        self.enable()
+        pth = self.sessions / f"rollout-2026-11-11T10-00-00-{TID}.jsonl"
+        torn_event = json.dumps({"type": "event_msg", "payload": {"type": "token_count"}})
+        pth.write_text("\n".join([_meta_line(), _msg("user", "kept")]) + "\n" + torn_event[:-3])
+        p = self.hook(self.payload(str(pth)))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        f = self.ckpt_files()[0]
+        prefix = f.read_bytes()
+        marks = [r for r in self.records(f) if r["kind"] == "checkpoint"]
+        self.assertFalse(marks[0]["evidence"]["complete"])
+        # Repair only the excluded line: same messages, now complete.
+        pth.write_text("\n".join([_meta_line(), _msg("user", "kept"), torn_event]) + "\n")
+        p = self.hook(self.payload(str(pth)))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        raw = f.read_bytes()
+        self.assertTrue(raw.startswith(prefix))  # marker immutable, append-only
+        recs = self.records(f)
+        self.assertEqual(len([r for r in recs if r["kind"] == "checkpoint"]), 1)
+        self.assertEqual(len([r for r in recs if r["kind"] == "message"]), 1)
+        statuses = [r for r in recs if r["kind"] == "evidence_status"]
+        self.assertEqual(len(statuses), 1)
+        self.assertTrue(statuses[0]["evidence"]["complete"])
+        # Retrying the same repaired parse writes nothing more.
+        mid = f.read_bytes()
+        p = self.hook(self.payload(str(pth)))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(f.read_bytes(), mid)
+
+    def test_hook_complete_then_torn_updates_status_both_ways(self):
+        # Reverse repro: clean archive re-observed torn must not keep a stale
+        # optimistic complete:true.
+        self.enable()
+        path = self.rollout([_meta_line(), _msg("user", "kept")])
+        self.hook(self.payload(path))
+        f = self.ckpt_files()[0]
+        pth = Path(path)
+        pth.write_text("\n".join([_meta_line(), _msg("user", "kept")]) + "\n{torn")
+        p = self.hook(self.payload(str(pth)))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        statuses = [r for r in self.records(f) if r["kind"] == "evidence_status"]
+        self.assertEqual(len(statuses), 1)
+        self.assertFalse(statuses[0]["evidence"]["complete"])
+        self.assertIn("torn final line dropped", statuses[0]["evidence"]["notes"])
+
     def test_retry_growth_and_divergence(self):
         self.enable()
         base = [_meta_line(), _msg("user", "one")]

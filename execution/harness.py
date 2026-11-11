@@ -605,12 +605,28 @@ def _checkpoint_path(vault, harness, session_id):
     return os.path.join(checkpoints_dir(vault), f"ckpt-{key}.jsonl")
 
 
-def _parse_checkpoint_bytes(data, strict=False):
-    """Parse checkpoint JSONL bytes into (marker ids, segments).
+def _evidence_projection(meta):
+    """The status-relevant projection of parser evidence metadata.
 
-    segments maps seg -> message digests in seq order. strict=True raises on
-    any unparsable line (used for post-write verification)."""
-    markers, segments = set(), {}
+    Only completeness and notes define the observed status; other fields
+    (counts, trigger, thread id) ride along on records but never decide
+    whether a re-observation differs."""
+    if not isinstance(meta, dict):
+        return None
+    notes = meta.get("notes")
+    return {"complete": bool(meta.get("complete", True)),
+            "notes": [str(n) for n in notes] if isinstance(notes, list) else []}
+
+
+def _parse_checkpoint_bytes(data, strict=False):
+    """Parse checkpoint JSONL bytes into (marker ids, segments, status).
+
+    segments maps seg -> message digests in seq order. status maps checkpoint
+    id -> latest evidence projection: the marker's evidence, overridden by
+    any later append-only evidence_status observation in file order.
+    strict=True raises on any unparsable line (used for post-write
+    verification)."""
+    markers, segments, status = set(), {}, {}
     for line in data.split(b"\n"):
         if not line:
             continue
@@ -624,7 +640,16 @@ def _parse_checkpoint_bytes(data, strict=False):
             segments.setdefault(r.get("seg", 0), []).append((r.get("seq", 0), r.get("id")))
         elif r.get("kind") == "checkpoint" and r.get("id"):
             markers.add(r["id"])
-    return markers, {seg: [mid for _, mid in sorted(rows)] for seg, rows in segments.items()}
+            ev = _evidence_projection(r.get("evidence"))
+            if ev is not None:
+                status[r["id"]] = ev
+        elif r.get("kind") == "evidence_status" and r.get("id"):
+            ev = _evidence_projection(r.get("evidence"))
+            if ev is not None:
+                status[r["id"]] = ev
+    return (markers,
+            {seg: [mid for _, mid in sorted(rows)] for seg, rows in segments.items()},
+            status)
 
 
 def _scan_checkpoint_file(path):
@@ -701,34 +726,55 @@ def checkpoint_transcript(vault, harness, session_id, project, messages, *,
                     data = data[:last + 1] if last >= 0 else b""
                     os.ftruncate(fd, len(data))
                     _log(vault, "checkpoint: dropped uncommitted torn tail")
-                markers, segments = _parse_checkpoint_bytes(data)
+                markers, segments, status = _parse_checkpoint_bytes(data)
+                new_status = None
                 if digest in markers:
-                    return digest
-                current = max(segments) if segments else -1
-                base = segments.get(current, []) if current >= 0 else []
-                mds = [hashlib.sha256(_canonical_json(m).encode("utf-8")).hexdigest()[:16]
-                       for m in safe]
-                if current >= 0 and len(base) <= len(mds) and base == mds[:len(base)]:
-                    seg, start = current, len(base)  # grown transcript: append only the tail
+                    if meta is None:
+                        return digest
+                    new_status = _evidence_projection(meta)
+                    if status.get(digest) == new_status:
+                        # Exact same evidence re-observed: no write at all.
+                        return digest
+                    # The same archived messages were re-observed with a
+                    # different completeness/notes (e.g. a torn rollout tail
+                    # later repaired, or a previously clean parse now torn).
+                    # Append an observation record; never rewrite the
+                    # acknowledged marker and never duplicate messages. The
+                    # marker's digest and the segment archive keep their
+                    # identity; the latest evidence_status is the current
+                    # status of that same archived evidence, not a claim
+                    # that earlier observations or content were lost.
+                    out = [{"kind": "evidence_status", "id": digest,
+                            "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                            "evidence": meta}]
                 else:
-                    seg, start = current + 1, 0      # divergent transcript: new segment
-                out = [{"kind": "message", "seg": seg, "seq": start + i, "id": mid,
-                        "message": m}
-                       for i, (mid, m) in enumerate(zip(mds[start:], safe[start:]))]
-                marker = {"kind": "checkpoint", "id": digest, "seg": seg,
-                          "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                          "harness": harness, "session_id": session_id, "project": project,
-                          "messages": len(safe), "require_checkpoint": bool(require_checkpoint),
-                          "trust": "raw-unreviewed"}
-                if parent_session_id:
-                    marker["parent_session_id"] = parent_session_id
-                if meta:
-                    # Parser-reported evidence provenance/completeness, e.g. a
-                    # partial Codex rollout parse. Metadata only: the digest
-                    # above covers messages, so identical retries stay
-                    # idempotent even when meta differs.
-                    marker["evidence"] = meta
-                out.append(marker)
+                    current = max(segments) if segments else -1
+                    base = segments.get(current, []) if current >= 0 else []
+                    mds = [hashlib.sha256(_canonical_json(m).encode("utf-8")).hexdigest()[:16]
+                           for m in safe]
+                    if current >= 0 and len(base) <= len(mds) and base == mds[:len(base)]:
+                        seg, start = current, len(base)  # grown transcript: append only the tail
+                    else:
+                        seg, start = current + 1, 0      # divergent transcript: new segment
+                    out = [{"kind": "message", "seg": seg, "seq": start + i, "id": mid,
+                            "message": m}
+                           for i, (mid, m) in enumerate(zip(mds[start:], safe[start:]))]
+                    marker = {"kind": "checkpoint", "id": digest, "seg": seg,
+                              "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                              "harness": harness, "session_id": session_id, "project": project,
+                              "messages": len(safe), "require_checkpoint": bool(require_checkpoint),
+                              "trust": "raw-unreviewed"}
+                    if parent_session_id:
+                        marker["parent_session_id"] = parent_session_id
+                    if meta:
+                        # Parser-reported evidence provenance/completeness,
+                        # e.g. a partial Codex rollout parse. Metadata only:
+                        # the digest above covers messages, so identical
+                        # retries stay idempotent even when meta differs; a
+                        # later status change appends an evidence_status
+                        # record instead of rewriting this marker.
+                        marker["evidence"] = meta
+                    out.append(marker)
                 payload = ("\n".join(json.dumps(r, ensure_ascii=False) for r in out) + "\n"
                            ).encode("utf-8")
                 total = 0
@@ -754,8 +800,11 @@ def checkpoint_transcript(vault, harness, session_id, project, messages, *,
                     vdata = os.pread(fd, os.fstat(fd).st_size, 0)
                     if not vdata.endswith(b"\n"):
                         raise CheckpointError("checkpoint verification failed: torn state")
-                    if digest not in _parse_checkpoint_bytes(vdata, strict=True)[0]:
+                    vmarkers, _, vstatus = _parse_checkpoint_bytes(vdata, strict=True)
+                    if digest not in vmarkers:
                         raise CheckpointError("checkpoint verification failed: marker missing")
+                    if new_status is not None and vstatus.get(digest) != new_status:
+                        raise CheckpointError("checkpoint verification failed: status missing")
                 except CheckpointError:
                     raise
                 except (OSError, ValueError) as exc:
@@ -827,7 +876,7 @@ def checkpoints_main(argv=None):
                 st = os.lstat(p)
             except OSError:
                 continue
-            markers, segments = _scan_checkpoint_file(p)
+            markers, segments, _ = _scan_checkpoint_file(p)
             ts = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc)
             print(f"{name}  {st.st_size:>10}B  {len(markers)} checkpoints  "
                   f"{sum(len(s) for s in segments.values())} messages  "
