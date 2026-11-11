@@ -222,17 +222,32 @@ def _log(vault, msg):
     """Operational log. Callers pass fixed strings, event names and exception TYPES only:
     never prompt, assistant, note or exception text (it can carry user content)."""
     try:
-        os.makedirs(state_dir(vault), exist_ok=True)
-        path = os.path.join(state_dir(vault), "hook.log")
-        limit = DEFAULTS["max_log_bytes"]
-        try:
-            if os.path.getsize(path) > limit:
-                os.replace(path, path + ".1")
-        except OSError:
-            pass
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {msg[:200]}\n")
+        with _state_directory(vault, create=True) as dfd:
+            # Serialize rotation and append, including the backup path checks.
+            lock = _capture_regular(dfd, "hook-log.lock", os.O_RDWR | os.O_CREAT)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                fd = _capture_regular(dfd, "hook.log", os.O_RDWR | os.O_APPEND | os.O_CREAT)
+                try:
+                    if os.fstat(fd).st_size > DEFAULTS["max_log_bytes"]:
+                        try:
+                            backup = _capture_regular(dfd, "hook.log.1")
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            os.close(backup)
+                        os.replace("hook.log", "hook.log.1", src_dir_fd=dfd, dst_dir_fd=dfd)
+                        os.close(fd)
+                        fd = -1
+                        fd = _capture_regular(dfd, "hook.log", os.O_RDWR | os.O_APPEND | os.O_CREAT)
+                    line = f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} {msg[:200]}\n"
+                    with os.fdopen(fd, "a", encoding="utf-8", closefd=False) as stream:
+                        stream.write(line)
+                finally:
+                    if fd >= 0:
+                        os.close(fd)
+            finally:
+                os.close(lock)
     except OSError:
         pass
 
@@ -325,14 +340,32 @@ def _run(cmd, vault, timeout=6):
 
 
 @contextlib.contextmanager
+def _state_directory(vault, child=None, create=False):
+    """Open chosen vault state and optional one-level child without links."""
+    with contextlib.ExitStack() as stack:
+        root = os.open(os.path.realpath(vault), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, root)
+        parent = root
+        for name in (".secondbrain",) + ((child,) if child else ()):
+            if create:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=parent)
+                except FileExistsError:
+                    pass
+            parent = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        yield parent
+
+
+@contextlib.contextmanager
 def _lock(vault, name):
-    os.makedirs(state_dir(vault), exist_ok=True)
-    with open(os.path.join(state_dir(vault), name), "a+") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
+    with _state_directory(vault, create=True) as dfd:
+        fd = _capture_regular(dfd, name, os.O_RDWR | os.O_CREAT)
         try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+            os.close(fd)
 
 
 # -------------------------------------------------------- session state -----
@@ -351,37 +384,58 @@ STATE_MAX_TURNS = 8  # bounded in-flight/recent turn fallbacks per session
 
 def _load_state(vault, session_id, harness="generic"):
     try:
-        with open(_state_path(vault, session_id, harness), encoding="utf-8") as f:
-            data = json.load(f)
+        with _state_directory(vault, "hook-state") as dfd:
+            fd = _capture_regular(dfd, os.path.basename(_state_path(vault, session_id, harness)))
+            with os.fdopen(fd, "r", encoding="utf-8") as stream:
+                data = json.load(stream)
             return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def _save_state(vault, session_id, state, harness="generic"):
-    path = _state_path(vault, session_id, harness)
-    directory = os.path.dirname(path)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    # mkstemp is exclusive and 0600 regardless of umask. Replacing also fixes
-    # permissions of state files created by older versions with open(..., "w").
-    fd, tmp = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    name = os.path.basename(_state_path(vault, session_id, harness))
+    with _state_directory(vault, "hook-state", create=True) as dfd:
+        try:
+            old = _capture_regular(dfd, name)
+        except FileNotFoundError:
+            pass
+        else:
+            os.close(old)
+        # Exclusive, private temp file in the already-open directory. Replacing
+        # it also repairs permissions of regular legacy state files.
+        for _ in range(20):
+            tmp = ".state-" + os.urandom(12).hex() + ".tmp"
+            try:
+                fd = _capture_regular(dfd, tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise OSError("cannot allocate hook state temporary file")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(state, stream)
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        finally:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
 
 
 def _prune_state(vault, max_age_days=14):
-    d = os.path.join(state_dir(vault), "hook-state")
     cutoff = time.time() - max_age_days * 86400
     try:
-        for name in os.listdir(d):
-            p = os.path.join(d, name)
-            if os.path.getmtime(p) < cutoff:
-                os.unlink(p)
+        with _state_directory(vault, "hook-state") as dfd:
+            for name in os.listdir(dfd):
+                fd = _capture_regular(dfd, name)
+                try:
+                    expired = os.fstat(fd).st_mtime < cutoff
+                finally:
+                    os.close(fd)
+                if expired:
+                    os.unlink(name, dir_fd=dfd)
     except OSError:
         pass
 
@@ -1135,6 +1189,13 @@ def handle(env, vault=None):
     result = {"context": "", "captured": None, "event": env["event"]}
     if not cfg["hooks"]:
         return result
+    # Reject an existing redirected state root before context/recall/index or
+    # checkpoint work, even for anonymous events that take no hook-state lock.
+    try:
+        with _state_directory(vault):
+            pass
+    except FileNotFoundError:
+        pass
     sid = env["session_id"]
     project = project_name(env["cwd"]) if env["cwd"] else "secondbrain"
     ev = env["event"]

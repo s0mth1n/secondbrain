@@ -228,3 +228,18 @@ It raises before retry acknowledgement or append and preserves every old byte;
 it never silently truncates a torn tail or glues a new capture to it. Inspect and
 repair the local file explicitly before retrying. Framed malformed older lines
 retain the existing reader behavior (skipped), not a new whole-file validity claim.
+
+### Automatic hook state and log paths
+
+Generic hook-state locks, fallback reads, atomic saves, age pruning and operational
+logs now use descriptor-relative state directories and refuse linked/nonregular
+files, including hard-linked files. Log rotation validates the backup too. Unsafe
+state is not automatically repaired or deleted. A refused log is silently skipped,
+as before; hook command failures remain fail-open with empty output.
+
+An existing unsafe state root is refused before automatic event context, recall
+or index work, including anonymous events. This closes the reproduced redirected
+state-root hook effects, not every possible vault escape. Configuration is still
+read before this preflight; direct context/index/checkpoint/maintenance paths and
+concurrent hostile directory replacement outside these anchored operations are
+separate. No all-hook/all-operation filesystem safety guarantee is made.
