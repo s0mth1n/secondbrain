@@ -99,6 +99,28 @@ class AssertionsTests(unittest.TestCase):
   self.assertEqual(len(a.load(self.v)),before+1)
   self.assertTrue(a.write(self.v,'assert',p,'post','tester')['idempotent'])
   self.assertFalse(list((self.v/'.assertions').glob('.pending-*')))
+ def test_typed_scalar_idempotency_and_strict_schema(self):
+  p=self.payload(value=1);a.write(self.v,'assert',p,'typed','tester')
+  for value in (True,1.0):
+   with self.subTest(value=value):
+    with self.assertRaisesRegex(ValueError,'different content'):
+     a.write(self.v,'assert',{**p,'value':value},'typed','tester')
+  record=next(p for p in (self.v/'.assertions').glob('*.json'))
+  e=json.loads(record.read_text());e['schema_version']=True;record.write_text(json.dumps(e))
+  with self.assertRaisesRegex(ValueError,'schema'):a.query(self.v,self.s)
+ def test_postpublication_cleanup_failure_and_retry_sync_status(self):
+  p=self.payload();real=a.os.unlink
+  def fail_pending(path,*args,**kw):
+   if Path(path).name.startswith('.pending-'):raise PermissionError('injected cleanup')
+   return real(path,*args,**kw)
+  with mock.patch.object(a.os,'unlink',side_effect=fail_pending):
+   with self.assertRaisesRegex(RuntimeError,'published; pending cleanup failed; retry SAME request_id'):
+    a.write(self.v,'assert',p,'cleanup','tester')
+  self.assertEqual(len(a.query(self.v,self.s)['records']),1)
+  with mock.patch.object(a.os,'fsync',side_effect=OSError('retry sync')):
+   with self.assertRaisesRegex(RuntimeError,'already published; durability retry failed; retry SAME request_id'):
+    a.write(self.v,'assert',p,'cleanup','tester')
+  self.assertTrue(a.write(self.v,'assert',p,'cleanup','tester')['idempotent'])
  def test_no_overwrite_even_unexpected_uuid_collision(self):
   self.put();before={p.name:p.read_bytes() for p in (self.v/'.assertions').glob('*.json')}
   class Same:

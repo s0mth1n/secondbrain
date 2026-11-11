@@ -124,10 +124,12 @@ or guaranteed hardware survival. Temp cleanup is not canonical publication.
 
 request_id is vault-wide across operations. Exact payload/op/actor retry returns
 the committed event BEFORE checking current source, even if source changed or
-vanished. Same request_id with different content refuses. Error before publication
+vanished. Same request_id with different canonical typed content refuses (integer1, booleantrue and float1.0 are distinct). Error before publication
 leaves no event; error AFTER publication explicitly says durability unconfirmed
 and names the event: retry SAME request_id, never invent a new one. Canonical file
-is retained and retry syncs directory. A process crash can leave private `.pending-`
+is retained and retry syncs directory. A failed post-publication pending-temp
+cleanup likewise names the published event and SAME-request retry guidance;
+retry sync failure explicitly reports already published. A process crash can leave private `.pending-`
 files, ignored as unpublished; they do not prove a committed assertion.
 
 There is no disposable assertion index. Validate/read reconstruct state from all

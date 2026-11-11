@@ -158,7 +158,7 @@ def load(vault):
         try:
             e = json.loads(path.read_text(encoding='utf-8'),object_pairs_hook=unique_object)
             expected = {'schema_version', 'id', 'op', 'request_id', 'actor', 'recorded_at', 'payload'}
-            if not isinstance(e, dict) or set(e) != expected or e['schema_version'] != 1:
+            if not isinstance(e, dict) or set(e) != expected or type(e['schema_version']) is not int or e['schema_version'] != 1:
                 raise ValueError('schema')
             if not re.fullmatch(r'[0-9a-f]{32}', e['id']) or path.name != f"{e['id']}.json":
                 raise ValueError('id/filename')
@@ -202,12 +202,17 @@ def write(vault, op, payload, request_id, actor):
         events = load(vault)
         for e in events:
             if e['request_id'] == request_id:
-                if (e['op'], e['payload'], e['actor']) != (op, p, actor):
+                if canonical([e['op'], e['payload'], e['actor']]) != canonical([op, p, actor]):
                     raise ValueError('request ID already used for different content')
-                directory = root(vault)
-                dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try: os.fsync(dfd)
-                finally: os.close(dfd)
+                try:
+                    directory = root(vault)
+                    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(dfd)
+                    finally:
+                        os.close(dfd)
+                except OSError as exc:
+                    raise RuntimeError(f'event {e["id"]} already published; durability retry failed; retry SAME request_id') from exc
                 return {'event': e, 'idempotent': True}
         if len(events) >= MAX_EVENTS:
             raise ValueError('event limit reached')
@@ -253,7 +258,12 @@ def write(vault, op, payload, request_id, actor):
                 raise RuntimeError(f'event {event["id"]} published but durability unconfirmed; retry SAME request_id') from exc
             raise
         finally:
-            if os.path.exists(tmp): os.unlink(tmp)
+            try:
+                if os.path.exists(tmp): os.unlink(tmp)
+            except OSError as exc:
+                if published:
+                    raise RuntimeError(f'event {event["id"]} published; pending cleanup failed; retry SAME request_id') from exc
+                raise
         return {'event': event, 'idempotent': False}
 
 
