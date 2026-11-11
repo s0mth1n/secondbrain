@@ -444,8 +444,10 @@ def recall(vault, prompt, cfg=None):
     for h in hits if isinstance(hits, list) else []:
         if not isinstance(h, dict):
             continue
-        # Zero BM25 weight means only an unweighted field (e.g. the path)
-        # matched. That is useful for explicit lookup, not automatic evidence.
+        # Current automatic-recall policy drops exact-zero BM25 scores.
+        # Path is UNINDEXED, so zero is not evidence of a path-only match.
+        # A ubiquitous legitimate term may also score zero; keep this heuristic
+        # separate from answerability/confidence and retain explicit search.
         try:
             if abs(float(h.get("score", 0))) == 0:
                 continue

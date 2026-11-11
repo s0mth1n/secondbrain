@@ -37,7 +37,7 @@ tools it may or may not call. Hooks run whether or not the model remembers to.
 
 ## Recall eligibility and explicit history
 
-Automatic recall injects only current/active curated notes, not notes explicitly marked superseded or deprecated. It labels `STALE` metadata, retains complete source paths, and stays within `recall_max_chars`; this is reference evidence, not a correctness or verification guarantee. Query normalization preserves Unicode words and up to 32 distinct content terms. It is lexical, not a semantic retriever or a proven answerability classifier.
+Automatic recall injects only current/active curated notes, not notes explicitly marked superseded or deprecated. Unrecognised/custom truth states are excluded from automatic/active-only search but remain available through explicit `all`. It labels `STALE` metadata, retains complete source paths, and stays within `recall_max_chars`; this is reference evidence, not a correctness or verification guarantee. Query normalization preserves Unicode words and up to 32 distinct content terms. It is lexical, not a semantic retriever or a proven answerability classifier.
 
 For historical evidence, use explicit `sb search "<topic>" --status all` or MCP/Hermes search with `status: "all"`; `superseded`/`deprecated` select those states alone. `active` excludes both inactive states. An explicit all-status search prioritizes lexical relevance across history; read the returned truth-state metadata. No dates or state transitions are inferred from the prompt. Details, source review and small-fixture results: [evidence retrieval research](research/2026-11-11-evidence-retrieval.md).
 
