@@ -371,7 +371,16 @@ def init_db(conn: sqlite3.Connection):
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     conn.execute("PRAGMA foreign_keys = ON;")
+    _init_schema(conn)
 
+
+def _init_schema(conn: sqlite3.Connection):
+    """Derived tables only: safe inside the rebuild transaction.
+
+    Connection PRAGMAs belong in init_db/the rebuild setup, never here:
+    synchronous cannot change inside a transaction, and foreign_keys is a
+    no-op there. This helper must not commit independently.
+    """
     conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS vault USING fts5(
             path UNINDEXED,
@@ -465,34 +474,31 @@ def rebuild_index(vault_path: str, db_path: str):
     slug_map = build_slug_map(vault_path)
 
     conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    # Dangling edges are audit data, not fatal: a note may link to a target
-    # that does not exist yet, and one bad wikilink must not take down the
-    # whole index (search, dedup and ci-validate check 10 all read this DB).
-    # init_db enables FK enforcement; override it here and in the incremental
-    # paths. File-level wikilink validity stays enforced by ci-validate
-    # check 1 (validate-wikilinks) and unresolved DB edges are reported by
-    # check 10.
-    conn.execute("PRAGMA foreign_keys = OFF;")
-
-    conn.execute("DROP TABLE IF EXISTS vault")
-    conn.execute("DROP TABLE IF EXISTS edges")
-    conn.execute("DROP TABLE IF EXISTS nodes")
-    init_db(conn)
-    conn.execute("PRAGMA foreign_keys = OFF;")  # init_db re-enables; keep off
-
-    count = 0
-    edge_count = 0
-
-    with conn:
-        for fpath in iter_indexed_markdown_files(vault_path):
-            upsert_note(conn, fpath, vault_path, slug_map)
-            count += 1
-
-        edge_count = conn.execute("SELECT count(*) FROM edges").fetchone()[0]
-
-    conn.close()
+    try:
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        # Dangling links remain audit data. Set connection options before BEGIN:
+        # foreign_keys cannot change inside a transaction.
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        # Explicit BEGIN includes the schema replacement as well as inserts.
+        # Python's connection context alone does not begin a transaction for DDL.
+        # Keep unrelated tables (revisions/access_log/custom metadata) in place;
+        # replacing the DB file would lose or race their concurrent writes.
+        conn.execute("BEGIN IMMEDIATE")
+        with conn:
+            conn.execute("DROP TABLE IF EXISTS vault")
+            conn.execute("DROP TABLE IF EXISTS edges")
+            conn.execute("DROP TABLE IF EXISTS nodes")
+            _init_schema(conn)
+            count = 0
+            for fpath in iter_indexed_markdown_files(vault_path):
+                upsert_note(conn, fpath, vault_path, slug_map)
+                count += 1
+            edge_count = conn.execute("SELECT count(*) FROM edges").fetchone()[0]
+    finally:
+        # close rolls back even a BaseException or interrupted BEGIN/setup path;
+        # successful context exit above has already committed.
+        conn.close()
     print(f"[OK] Rebuilt FTS5 & Relational Graph: {count} notes, {edge_count} edges (WAL mode).")
 
 
