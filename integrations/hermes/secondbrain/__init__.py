@@ -193,9 +193,12 @@ class SecondBrainProvider(MemoryProvider):
             return []
         return [
             {"name": "secondbrain_search",
-             "description": "Search the user's curated notes (decisions, lessons, notes).",
+             "description": "Search curated notes; status=active selects current notes, "
+                            "status=all includes history with truth-state metadata.",
              "parameters": {"type": "object", "properties": {
-                 "query": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["query"]}},
+                 "query": {"type": "string"}, "limit": {"type": "integer"},
+                 "status": {"type": "string", "enum": ["active", "superseded", "deprecated", "all"],
+                            "default": "all"}}, "required": ["query"]}},
             {"name": "secondbrain_read",
              "description": "Read one note by path or wiki key; returns content and its revision.",
              "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
@@ -216,9 +219,13 @@ class SecondBrainProvider(MemoryProvider):
         try:
             if tool_name == "secondbrain_search":
                 import subprocess
+                status = args.get("status", "all")
+                if status not in ("active", "superseded", "deprecated", "all"):
+                    return json.dumps({"error": "invalid search status"})
                 proc = subprocess.run(
                     ["bash", str(Path(self._vault) / "execution" / "search-fts.sh"), args["query"],
-                     "--format", "json", "--limit", str(int(args.get("limit", 5)))],
+                     "--format", "json", "--limit", str(int(args.get("limit", 5))),
+                     "--status", status],
                     capture_output=True, text=True, timeout=20,
                     env={**os.environ, "SECOND_BRAIN_DIR": self._vault})
                 return proc.stdout if proc.returncode == 0 else json.dumps({"error": proc.stderr.strip()})

@@ -1,0 +1,275 @@
+{
+  "fixture_version": 1,
+  "scope": "Original synthetic retrieval-policy regression fixture. Not LongMemEval/LoCoMo data, generated-answer accuracy or a representative personal-memory benchmark.",
+  "top_k": 3,
+  "cases": 18,
+  "passed": 10,
+  "evidence_recall_at_3": 0.75,
+  "forbidden_returns": 2,
+  "missing_warning_labels": 1,
+  "results": [
+    {
+      "id": "exact-lexical",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/wal-backup.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "plain-language",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/wal-backup.md",
+        "brain/notes/orion-payments.md",
+        "brain/notes/nebula-old.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "latest-city",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/mira-city-current.md",
+        "brain/notes/mira-ceramics.md",
+        "brain/notes/mira-exhibition.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "deprecated-only",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/nebula-old.md",
+        "brain/notes/wal-backup.md",
+        "brain/notes/orion-payments.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [
+        "brain/notes/nebula-old.md"
+      ],
+      "missing_labels": [],
+      "empty_ok": false,
+      "evidence_recall_at_3": null,
+      "passed": false
+    },
+    {
+      "id": "history-explicit",
+      "surface": "search",
+      "returned_paths": [
+        "brain/notes/mira-city-current.md",
+        "brain/notes/mira-ceramics.md",
+        "brain/notes/mira-exhibition.md"
+      ],
+      "missing_evidence": [
+        "brain/notes/mira-city-old.md"
+      ],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 0.0,
+      "passed": false
+    },
+    {
+      "id": "superseded-explicit",
+      "surface": "search",
+      "returned_paths": [
+        "brain/notes/mira-city-old.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "current-explicit",
+      "surface": "search",
+      "returned_paths": [
+        "brain/notes/mira-city-current.md",
+        "brain/notes/mira-ceramics.md",
+        "brain/notes/mira-exhibition.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "two-evidence-dates",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/mira-exhibition.md",
+        "brain/notes/mira-ceramics.md",
+        "brain/notes/mira-city-current.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "multilingual-hindi",
+      "surface": "recall",
+      "returned_paths": [],
+      "missing_evidence": [
+        "brain/notes/hindi-preference.md"
+      ],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 0.0,
+      "passed": false
+    },
+    {
+      "id": "late-query-evidence",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/wal-backup.md",
+        "brain/notes/orion-roadmap.md",
+        "brain/notes/stale-quartz.md"
+      ],
+      "missing_evidence": [
+        "brain/notes/pulsar-archive.md"
+      ],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 0.0,
+      "passed": false
+    },
+    {
+      "id": "technical-runtime",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/gannet-go.md",
+        "brain/notes/fjord-python.md",
+        "brain/notes/orion-payments.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "distractor-roadmap",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/orion-payments.md",
+        "brain/notes/orion-roadmap.md",
+        "brain/notes/fjord-python.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": true
+    },
+    {
+      "id": "stale-metadata-warning",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/stale-quartz.md",
+        "brain/notes/wal-backup.md",
+        "brain/notes/orion-payments.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [
+        "STALE"
+      ],
+      "empty_ok": true,
+      "evidence_recall_at_3": 1.0,
+      "passed": false
+    },
+    {
+      "id": "unrelated-query",
+      "surface": "recall",
+      "returned_paths": [],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": null,
+      "passed": true
+    },
+    {
+      "id": "unknown-unique-entity",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/hindi-preference.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": false,
+      "evidence_recall_at_3": null,
+      "passed": false
+    },
+    {
+      "id": "exclude-raw-intake",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/hindi-preference.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": false,
+      "evidence_recall_at_3": null,
+      "passed": false
+    },
+    {
+      "id": "exclude-hidden-capture",
+      "surface": "recall",
+      "returned_paths": [],
+      "missing_evidence": [],
+      "forbidden_returned": [],
+      "missing_labels": [],
+      "empty_ok": true,
+      "evidence_recall_at_3": null,
+      "passed": true
+    },
+    {
+      "id": "superseded-only",
+      "surface": "recall",
+      "returned_paths": [
+        "brain/notes/nebula-old.md",
+        "brain/notes/mica-retired.md"
+      ],
+      "missing_evidence": [],
+      "forbidden_returned": [
+        "brain/notes/mica-retired.md"
+      ],
+      "missing_labels": [],
+      "empty_ok": false,
+      "evidence_recall_at_3": null,
+      "passed": false
+    }
+  ],
+  "code_revision": "52c055eb1a425b38f6383ef678a07842daaed207",
+  "fixture_sha256": "a334bf4c855aa28ede64620e484663d058013eb05377037f9b76d968293d4629"
+}

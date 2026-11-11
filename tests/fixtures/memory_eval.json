@@ -1,0 +1,357 @@
+{
+  "version": 1,
+  "purpose": "Original synthetic retrieval-policy regression fixture. Not LongMemEval/LoCoMo data, generated-answer accuracy or a representative personal-memory benchmark.",
+  "notes": [
+    {
+      "id": "wal-backup",
+      "path": "brain/notes/wal-backup.md",
+      "title": "SQLite WAL backup",
+      "body": "Checkpoint the SQLite WAL before copying the database file for a standalone backup.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "mira-city-old",
+      "path": "brain/notes/mira-city-old.md",
+      "title": "Mira city in 2024",
+      "body": "Mira lived in Lisbon during 2024. This was replaced by the later move to Porto.",
+      "truth_state": "superseded",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "mira-city-current",
+      "path": "brain/notes/mira-city-current.md",
+      "title": "Mira current city",
+      "body": "Mira moved to Porto in February 2025 and currently lives in Porto.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "mira-ceramics",
+      "path": "brain/notes/mira-ceramics.md",
+      "title": "Mira ceramics course",
+      "body": "Mira started a ceramics course on 2025-01-12.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "mira-exhibition",
+      "path": "brain/notes/mira-exhibition.md",
+      "title": "Mira ceramics exhibition",
+      "body": "Mira held a ceramics exhibition on 2025-04-12.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "nebula-old",
+      "path": "brain/notes/nebula-old.md",
+      "title": "Nebula deployment policy",
+      "body": "Nebula deployment used the retired single-host rollout policy.",
+      "truth_state": "deprecated",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "hindi-preference",
+      "path": "brain/notes/hindi-preference.md",
+      "title": "नील की भाषा",
+      "body": "नील की पसंदीदा भाषा हिंदी है।",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "pulsar-archive",
+      "path": "brain/notes/pulsar-archive.md",
+      "title": "Pulsar compaction archive",
+      "body": "Pulsar compaction archive segments require sealing prior to transfer.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "gannet-go",
+      "path": "brain/notes/gannet-go.md",
+      "title": "Gannet Go runtime",
+      "body": "Gannet workers use Go version 1.23.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "fjord-python",
+      "path": "brain/notes/fjord-python.md",
+      "title": "Fjord Python runtime",
+      "body": "Fjord workers use Python version 3.12.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "stale-quartz",
+      "path": "brain/notes/stale-quartz.md",
+      "title": "Quartz endpoint",
+      "body": "The Quartz service endpoint is quartz.internal.example.invalid and needs rechecking.",
+      "truth_state": "active",
+      "stale_after": "2000-01-01T00:00:00Z"
+    },
+    {
+      "id": "orion-payments",
+      "path": "brain/notes/orion-payments.md",
+      "title": "Orion payment processor",
+      "body": "Orion payments use the HelixPay payment processor.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "orion-roadmap",
+      "path": "brain/notes/orion-roadmap.md",
+      "title": "Orion roadmap",
+      "body": "Orion roadmap contains a calendar redesign and onboarding work.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "raw-only",
+      "path": "raw/inbox.md",
+      "title": "Raw intake",
+      "body": "Rawson pending personal preference is unreviewed.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "capture-only",
+      "path": ".secondbrain/captures/fake.md",
+      "title": "Hidden capture",
+      "body": "CaptureOnlyZephyr is a conversation capture, not curated memory.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "mica-retired",
+      "path": "brain/notes/mica-retired.md",
+      "title": "RetiredMica routing policy",
+      "body": "RetiredMica routed events through a discontinued broker.",
+      "truth_state": "superseded",
+      "stale_after": "2099-12-31T00:00:00Z"
+    }
+  ],
+  "cases": [
+    {
+      "id": "exact-lexical",
+      "query": "SQLite WAL backup copying checkpoint",
+      "expected_paths": [
+        "brain/notes/wal-backup.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "plain-language",
+      "query": "How should I copy the SQLite database for a backup?",
+      "expected_paths": [
+        "brain/notes/wal-backup.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "latest-city",
+      "query": "Which city does Mira currently live in?",
+      "expected_paths": [
+        "brain/notes/mira-city-current.md"
+      ],
+      "forbidden_paths": [
+        "brain/notes/mira-city-old.md"
+      ],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "deprecated-only",
+      "query": "What is the Nebula deployment policy?",
+      "expected_paths": [],
+      "forbidden_paths": [
+        "brain/notes/nebula-old.md"
+      ],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": true
+    },
+    {
+      "id": "history-explicit",
+      "query": "Mira city Lisbon",
+      "expected_paths": [
+        "brain/notes/mira-city-old.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "search",
+      "status": "all",
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "superseded-explicit",
+      "query": "Mira city",
+      "expected_paths": [
+        "brain/notes/mira-city-old.md"
+      ],
+      "forbidden_paths": [
+        "brain/notes/mira-city-current.md"
+      ],
+      "surface": "search",
+      "status": "superseded",
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "current-explicit",
+      "query": "Mira city",
+      "expected_paths": [
+        "brain/notes/mira-city-current.md"
+      ],
+      "forbidden_paths": [
+        "brain/notes/mira-city-old.md"
+      ],
+      "surface": "search",
+      "status": "active",
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "two-evidence-dates",
+      "query": "Mira ceramics course exhibition",
+      "expected_paths": [
+        "brain/notes/mira-ceramics.md",
+        "brain/notes/mira-exhibition.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "multilingual-hindi",
+      "query": "नील की पसंदीदा भाषा क्या है?",
+      "expected_paths": [
+        "brain/notes/hindi-preference.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "late-query-evidence",
+      "query": "Before giving me an answer could you please check our previous notes and remind me about the Pulsar compaction archive?",
+      "expected_paths": [
+        "brain/notes/pulsar-archive.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "technical-runtime",
+      "query": "Which Go runtime do Gannet workers use?",
+      "expected_paths": [
+        "brain/notes/gannet-go.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "distractor-roadmap",
+      "query": "Which payment processor does Orion use?",
+      "expected_paths": [
+        "brain/notes/orion-payments.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": false
+    },
+    {
+      "id": "stale-metadata-warning",
+      "query": "What is the Quartz endpoint?",
+      "expected_paths": [
+        "brain/notes/stale-quartz.md"
+      ],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [
+        "STALE"
+      ],
+      "expect_empty": false
+    },
+    {
+      "id": "unrelated-query",
+      "query": "Bouldering chalk magnesium carbonate",
+      "expected_paths": [],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": true
+    },
+    {
+      "id": "unknown-unique-entity",
+      "query": "What does VelariumHypernova prefer?",
+      "expected_paths": [],
+      "forbidden_paths": [],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": true
+    },
+    {
+      "id": "exclude-raw-intake",
+      "query": "Rawson pending personal preference",
+      "expected_paths": [],
+      "forbidden_paths": [
+        "raw/inbox.md"
+      ],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": true
+    },
+    {
+      "id": "exclude-hidden-capture",
+      "query": "CaptureOnlyZephyr conversation capture",
+      "expected_paths": [],
+      "forbidden_paths": [
+        ".secondbrain/captures/fake.md"
+      ],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": true
+    },
+    {
+      "id": "superseded-only",
+      "query": "RetiredMica routing policy",
+      "expected_paths": [],
+      "forbidden_paths": [
+        "brain/notes/mica-retired.md"
+      ],
+      "surface": "recall",
+      "status": null,
+      "required_text": [],
+      "expect_empty": true
+    }
+  ]
+}

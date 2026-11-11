@@ -54,11 +54,15 @@ while [[ $# -gt 0 ]]; do
         --log-access) NO_LOG=false; shift ;;
         --no-temporal) NO_TEMPORAL=true; shift ;;
         --no-log) NO_LOG=true; shift ;;
-        --help)   echo "Usage: $0 <query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type <type>] [--tag <tag>] [--status active|superseded|all] [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay] [--temporal] [--log-access] [--no-temporal] [--no-log]"; exit 0 ;;
+        --help)   echo "Usage: $0 <query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type <type>] [--tag <tag>] [--status active|superseded|deprecated|all] [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay] [--temporal] [--log-access] [--no-temporal] [--no-log]"; exit 0 ;;
         *)        QUERY="${QUERY:+$QUERY }$1"; shift ;;
     esac
 done
 
+case "$STATUS_FILTER" in
+    ""|active|superseded|deprecated|all) ;;
+    *) echo "Error: status must be active, superseded, deprecated or all" >&2; exit 2 ;;
+esac
 [[ -z "$QUERY" ]] && { echo "Error: no query provided" >&2; exit 1; }
 [[ ! -f "$FTS_DB" ]] && {
     echo "Index not found at $FTS_DB. Building now..." >&2
@@ -149,9 +153,10 @@ if tag_filter:
 
 if status_filter:
     if status_filter == 'active':
-        where_clauses.append("truth_state != 'superseded'")
-    elif status_filter == 'superseded':
-        where_clauses.append("truth_state = 'superseded'")
+        where_clauses.append("COALESCE(truth_state, '') IN ('active', 'current', '')")
+    elif status_filter in ('superseded', 'deprecated'):
+        where_clauses.append("truth_state = ?")
+        params.append(status_filter)
 
 if plane_filter and plane_filter != 'all':
     where_clauses.append("plane = ?")
@@ -185,7 +190,7 @@ sql = f"""
     WHERE {' AND '.join(where_clauses)}
     ORDER BY
         (CASE
-            WHEN truth_state = 'superseded' THEN 100
+            WHEN truth_state IN ('superseded', 'deprecated') AND '{status_filter}' != 'all' THEN 100
             WHEN plane = 'institutional' THEN 0
             WHEN plane = 'procedural' THEN 1
             ELSE 2
@@ -270,7 +275,8 @@ def rank_key(row):
     plane = row.get("plane")
     truth = row.get("truth_state")
     return (
-        100 if truth == "superseded" else 0 if plane == "institutional" else 1 if plane == "procedural" else 2,
+        100 if truth in ("superseded", "deprecated") and status_filter != "all"
+        else 0 if plane == "institutional" else 1 if plane == "procedural" else 2,
         -row.get("effective", abs(float(row.get("score") or 0.0))),
         row.get("path", ""),
     )
@@ -349,9 +355,10 @@ if hops > 0 and result_rows:
                 graph_where.append("tags LIKE ?")
                 graph_params.append(f"%{tag_filter}%")
             if status_filter == "active":
-                graph_where.append("truth_state != 'superseded'")
-            elif status_filter == "superseded":
-                graph_where.append("truth_state = 'superseded'")
+                graph_where.append("COALESCE(truth_state, '') IN ('active', 'current', '')")
+            elif status_filter in ("superseded", "deprecated"):
+                graph_where.append("truth_state = ?")
+                graph_params.append(status_filter)
             if plane_filter and plane_filter != "all":
                 graph_where.append("plane = ?")
                 graph_params.append(plane_filter)
@@ -435,8 +442,8 @@ else:
         if r.get('hop', 0) > 0:
             flags.append(f"[GRAPH-HOP-1 via {r['via']} ({r['rel']})]")
 
-        if r['truth_state'] == 'superseded':
-            flags.append('[SUPERSEDED]')
+        if r['truth_state'] in ('superseded', 'deprecated'):
+            flags.append('[' + r['truth_state'].upper() + ']')
         if r['stale_after'] and r['stale_after'][:10] < today:
             flags.append('[STALE]')
         flag_str = f" {' '.join(flags)}" if flags else ""

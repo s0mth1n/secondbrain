@@ -35,6 +35,12 @@ tools it may or may not call. Hooks run whether or not the model remembers to.
 - Hook-state files are atomically replaced with mode 0600, including files made by older versions with wider permissions. State in inactive sessions is not rewritten until they are used again.
 - Hooks fail open: any error is logged to `.secondbrain/hook.log` and the harness gets an empty result.
 
+## Recall eligibility and explicit history
+
+Automatic recall injects only current/active curated notes, not notes explicitly marked superseded or deprecated. It labels `STALE` metadata, retains complete source paths, and stays within `recall_max_chars`; this is reference evidence, not a correctness or verification guarantee. Query normalization preserves Unicode words and up to 32 distinct content terms. It is lexical, not a semantic retriever or a proven answerability classifier.
+
+For historical evidence, use explicit `sb search "<topic>" --status all` or MCP/Hermes search with `status: "all"`; `superseded`/`deprecated` select those states alone. `active` excludes both inactive states. An explicit all-status search prioritizes lexical relevance across history; read the returned truth-state metadata. No dates or state transitions are inferred from the prompt. Details, source review and small-fixture results: [evidence retrieval research](research/2026-11-11-evidence-retrieval.md).
+
 ## Configuration safety and state identity
 
 `harness.json` is optional: an absent file uses the defaults above. An existing invalid file disables the hook/provider integration, rather than silently enabling it. It must be a JSON object containing only the options in `execution/harness.py`'s `DEFAULTS`; booleans must be JSON `true`/`false`, not strings, and numeric options must be non-negative JSON integers. Unknown options, duplicate keys, unreadable files and files longer than 65536 characters are invalid. `sb harness status [--json]` reports effective switches and a fixed error reason, and exits 1 for invalid configuration. It never echoes invalid values. Fix/remove the invalid file to restore the intended settings. No state or captures are written while invalid.

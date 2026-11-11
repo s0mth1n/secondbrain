@@ -54,7 +54,8 @@ DEFAULT_ACTOR = os.environ.get("SB_ACTOR", "mcp")
 TOOLS = [
     {
         "name": "memory_search",
-        "description": "Search the shared memory vault (BM25 ranked, read-only).",
+        "description": "Search curated notes (BM25, read-only). Use status=active for current "
+                       "notes; status=all includes historical notes, with explicit truth-state metadata.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -65,6 +66,8 @@ TOOLS = [
                 "type": {"type": "string",
                          "description": "decision|lesson|note|reference|idea"},
                 "tag": {"type": "string"},
+                "status": {"type": "string", "enum": ["active", "superseded", "deprecated", "all"],
+                           "default": "all"},
             },
             "required": ["query"],
         },
@@ -174,6 +177,10 @@ def call_tool(name, arguments):
     if name == "memory_search":
         cmd = ["bash", str(_script_dir / "search-fts.sh"), args["query"],
                "--format", "json", "--limit", str(int(args.get("limit", 5)))]
+        status = args.get("status", "all")
+        if status not in ("active", "superseded", "deprecated", "all"):
+            return _tool_text("status must be active, superseded, deprecated or all", True)
+        cmd += ["--status", status]
         if args.get("plane"):
             cmd += ["--plane", args["plane"]]
         if args.get("type"):

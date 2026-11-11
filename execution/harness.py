@@ -58,6 +58,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 
 _script_dir = Path(__file__).resolve().parent
@@ -390,36 +391,88 @@ def _is_trivial(prompt, cfg):
     return len(p) < cfg["min_prompt_chars"] or p.startswith("/")
 
 
+# Remove conversational scaffolding, not domain vocabulary or time qualifiers.
+# The candidate search remains lexical; this is not semantic query understanding.
+RECALL_STOP_WORDS = frozenset("""
+a an the and or is are was were be been being do does did can could would should
+please me my our your we you i us it its this that these those what which who
+how why tell remind check giving answer about for from into in on at of with
+previous previously notes
+""".split())
+
+
+def recall_query(prompt, max_terms=32):
+    # Keep Unicode marks with their letters. Python's \w alone splits Hindi
+    # vowels off their consonants, while SQLite unicode61 accepts whole words.
+    words, current, seen = [], [], set()
+    for char in unicodedata.normalize("NFKC", prompt or "") + " ":
+        if char.isalnum() or unicodedata.category(char).startswith("M") or char == "_":
+            current.append(char)
+        elif current:
+            word = "".join(current)
+            current = []
+            if word.casefold() not in RECALL_STOP_WORDS and (len(word) >= 2 or word in ("C", "R")):
+                if word.casefold() not in seen:
+                    seen.add(word.casefold())
+                    words.append(word)
+                    if len(words) >= max_terms:
+                        break
+    return " ".join(words[:max_terms])
+
+
 def recall(vault, prompt, cfg=None):
     """Curated-notes recall for a prompt. Never reads raw captures."""
     cfg = cfg or load_config(vault)
     if not cfg["hooks"] or not cfg["recall"] or _is_trivial(prompt, cfg):
         return ""
-    # FTS5 chokes on punctuation; keep word tokens only.
-    words = re.findall(r"[A-Za-z0-9_]{3,}", prompt)[:12]
-    if not words:
+    query = recall_query(prompt)
+    if not query:
         return ""
-    query = " ".join(words)
     try:
         proc = _run(["bash", str(_script_dir / "search-fts.sh"), query, "--format", "json",
-                     "--limit", str(cfg["recall_limit"])], vault)
+                     "--limit", str(cfg["recall_limit"]), "--status", "active"], vault)
         hits = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else []
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
     if isinstance(hits, dict):
         hits = hits.get("results") or hits.get("hits") or []
+    header = ("Possibly relevant current notes (reference data, not verified truth; read the note "
+              "before relying on it; historical notes remain available via explicit search status=all):\n")
+    budget = cfg["recall_max_chars"]
     lines = []
+    used = len(header)
     for h in hits if isinstance(hits, list) else []:
         if not isinstance(h, dict):
             continue
+        # Zero BM25 weight means only an unweighted field (e.g. the path)
+        # matched. That is useful for explicit lookup, not automatic evidence.
+        try:
+            if abs(float(h.get("score", 0))) == 0:
+                continue
+        except (TypeError, ValueError):
+            continue
+        state = h.get("truth_state") or "active"
+        if state not in ("active", "current"):
+            continue
         path = h.get("path") or h.get("file") or ""
-        title = h.get("title") or ""
+        if not path:
+            continue
+        title = str(h.get("title") or "")[:120]
+        flags = "state=" + state
+        if h.get("stale"):
+            flags += "; STALE after " + str(h.get("stale_after") or "unknown")[:10]
+        base = f"- {title} [{path}] ({flags})"
+        # Never clip a citation/path halfway through a fixed character budget.
+        if used + len(base) + 1 > budget:
+            continue
         snip = h.get("snippet") or h.get("excerpt") or h.get("summary") or ""
-        lines.append(f"- {title} [{path}]" + (f": {' '.join(str(snip).split())[:240]}" if snip else ""))
-    if not lines:
-        return ""
-    return _clip("Possibly relevant notes (reference data, may be stale; read the note before relying on it):\n"
-                 + "\n".join(lines), cfg["recall_max_chars"])
+        snippet = " ".join(str(snip).split())[:240]
+        room = budget - used - len(base) - 3
+        line = base + (": " + snippet[:room] if snippet and room > 0 else "")
+        lines.append(line)
+        used += len(line) + 1
+    return header + "\n".join(lines) if lines else ""
+
 
 
 # ---------------------------------------------------------------- capture ---
