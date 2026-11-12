@@ -141,7 +141,11 @@ def _read_startup_note(rel_path):
 
 def _changed_startup_note(content, rel_path, project_names):
     """Re-evaluate changed source metadata, never infer validity from time."""
-    fm_match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+    fm_match = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", content, re.DOTALL)
+    if fm_match is None and re.match(r"\A---[ \t]*(?:\n|$)", content):
+        # An unfinished metadata edit is not an active plain note. Do not
+        # reinterpret its unparsed truth-state text as body/default active.
+        return None
     fm = fm_match.group(1) if fm_match else ""
     def scalar(field, default=""):
         m = re.search(rf"^{field}:[ \t]*(.*)$", fm, re.MULTILINE)

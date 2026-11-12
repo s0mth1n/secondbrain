@@ -175,6 +175,28 @@ class StartupEligibilityTests(unittest.TestCase):
                 elif source.exists() or source.is_symlink(): source.unlink()
                 outside_note.unlink(); outside.rmdir()
 
+    def test_changed_source_incomplete_opening_metadata_is_not_active_prose(self):
+        for path in (self.vault / 'brain/decisions').glob('*.md'):
+            path.unlink()
+        cases = ('---\ntitle: Aster\ntruth_state: deprecated\nHiddenBrokenMarker\n',
+                 '---\ntitle: Aster\ntruth_state: deprecated\n---not-a-delimiter\nHiddenBrokenMarker\n',
+                 '---')
+        for source in cases:
+            with self.subTest(source=source):
+                self.write('aster', 'active')
+                self.build()
+                path = self.vault / 'brain/decisions/aster.md'
+                path.write_text(source)
+                with self.scoped():
+                    self.assertEqual(self.ctx.get_scoped_knowledge('aster'), ([], []))
+        # Absence of an opening metadata block keeps indexed plain-note support.
+        self.write('aster', 'active')
+        self.build()
+        path.write_text('Plain updated Aster body. PlainSourceMarker\n')
+        with self.scoped():
+            active, _ = self.ctx.get_scoped_knowledge('aster')
+            self.assertIn('PlainSourceMarker', active[0]['excerpt'])
+
     def test_without_index(self):
         self.assert_eligibility()
 

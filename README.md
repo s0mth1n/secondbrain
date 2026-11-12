@@ -277,3 +277,9 @@ This does not repair the index or discover newly eligible notes that the stale
 index did not select, and does not change search or per-turn recall. Filesystem
 fallback discovery is unchanged. Each read is one local snapshot, not an atomic
 multi-note or hostile-concurrent-writer guarantee; no edit time is fact validity.
+
+Changed selected startup notes with an opening `---` metadata delimiter but no
+complete closing delimiter are omitted, rather than treating unparsed metadata
+as an active note's body. An ordinary note with no opening metadata block keeps
+its existing plain-note behavior. This check applies to changed selected source
+revalidation, not a general YAML validator or all indexed/fallback parsing.
