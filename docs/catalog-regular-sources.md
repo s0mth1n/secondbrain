@@ -1,0 +1,9 @@
+# Catalog regular-source observation
+
+Parent 321 compile-index.py opens every discovered Markdown leaf as text. A synthetic FIFO named brain/notes/feed.md blocks the entire command during read. A process-group-bounded two-second assessment reproduced the hang and verified that the preexisting BOOT_INDEX.md sentinel was still unchanged when stopped.
+
+Catalog traversal now observes each candidate with stat and skips sources that do not resolve to regular files before opening them. Stat errors join the existing OSError skip behavior for unreadable sources. This follows the existing best-effort scan policy: there is no new diagnostic or skipped-source counter, so a successful catalog may omit those entries. Regular files and live regular-file symlinks retain their prior behavior. A symlink to an outside regular file is still read; this change is not containment, rejects neither hardlinks nor symlinked ancestors, and does not close the stat/open replacement race. Boot output writing is unchanged, including its non-atomic I/O behavior.
+
+Two new tests reproduce both parent hangs and pass after the fix. A mixed fixture keeps ordinary and outside-linked regular sources and skips FIFO, FIFO symlink, directory, directory symlink, device symlink, dangling link and link loop. It asserts exact record count/entries, successful --check, unchanged source content and FIFO/dangling state. An all-skipped fixture verifies non-mutating --check returns 1 for an outdated sentinel, normal compile yields an empty catalog, then --check returns 0. Parent 321 times out in both tests with bounded group cleanup; no harness faults or candidate test failures occurred.
+
+Full 305-module results: unittest 1,149 tests (2 skipped, 2 expected failures); pytest 1,146 passed, 2 skipped, 2 xfailed. Four partitions, inherited hook Git configuration unset. No live vault, rollout, push or publication. Independent exact-candidate review is required before local adoption.

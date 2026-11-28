@@ -121,13 +121,17 @@ def load() -> tuple[list[str], list[tuple[str, str, str]]]:
     if not DB.is_file():
         raise SystemExit(f"FTS5 database not found: {DB} (run sb clean)")
     conn = sqlite3.connect(DB)
-    conn.row_factory = sqlite3.Row
-    nodes = [r["path"] for r in conn.execute("SELECT path FROM nodes")]
-    edges = [
-        (r["source_path"], r["target_path"], r["rel"])
-        for r in conn.execute("SELECT source_path, target_path, rel FROM edges")
-    ]
-    conn.close()
+    try:
+        # Both projections must belong to one committed graph generation.
+        conn.execute("BEGIN")
+        conn.row_factory = sqlite3.Row
+        nodes = [r["path"] for r in conn.execute("SELECT path FROM nodes")]
+        edges = [
+            (r["source_path"], r["target_path"], r["rel"])
+            for r in conn.execute("SELECT source_path, target_path, rel FROM edges")
+        ]
+    finally:
+        conn.close()
     return nodes, edges
 
 
@@ -192,7 +196,6 @@ def analyse(
     comps = sorted(nx.connected_components(G), key=len, reverse=True)
     deg = dict(G.degree())
     isolated = sorted(n for n, d in deg.items() if d == 0)
-    # sink = no inbound, has outbound; source = inbound, no outbound (directed)
     inn = Counter(t for s, t, _ in kept)
     out = Counter(s for s, t, _ in kept)
     # A SINK has no outbound edges (it can be reached but not followed onward);
@@ -250,44 +253,38 @@ def analyse(
 
     # degree-preserving null on the same degree sequence
     max_null = mean_null = 0.0
-    try:
-        conn = sqlite3.connect(DB)
-        G0 = G.subgraph(comps[0]) if comps else G
-        samples: dict[str, list[float]] = defaultdict(list)
-        maxima: list[float] = []
-        rng = random.Random(11)
-        for _ in range(iters):
-            H = nx.Graph()
-            H.add_nodes_from(G0.nodes())
-            for u, v in G0.edges():
-                H.add_edge(u, v)
-            try:
-                nx.double_edge_swap(H, nswap=nswap, max_tries=nswap * 500, seed=rng.randint(0, 2**31))
-            except Exception:
-                pass
-            sub = [c for c in nx.connected_components(H) if len(c) > 2]
-            if not sub:
-                continue
-            hg = H.subgraph(max(sub, key=len))
-            try:
-                b2 = nx.betweenness_centrality(hg, normalized=True)
-            except Exception:
-                continue
-            if b2:
-                maxima.append(max(b2.values()))
-                for n, v in b2.items():
-                    samples[n].append(v)
-        if maxima:
-            max_null, mean_null = max(maxima), statistics.fmean(maxima)
-    finally:
+    G0 = G.subgraph(comps[0]) if comps else G
+    samples: dict[str, list[float]] = defaultdict(list)
+    maxima: list[float] = []
+    rng = random.Random(11)
+    for _ in range(iters):
+        H = nx.Graph()
+        H.add_nodes_from(G0.nodes())
+        for u, v in G0.edges():
+            H.add_edge(u, v)
         try:
-            conn.close()
+            nx.double_edge_swap(H, nswap=nswap, max_tries=nswap * 500, seed=rng.randint(0, 2**31))
         except Exception:
             pass
+        sub = [c for c in nx.connected_components(H) if len(c) > 2]
+        if not sub:
+            continue
+        hg = H.subgraph(max(sub, key=len))
+        try:
+            b2 = nx.betweenness_centrality(hg, normalized=True)
+        except Exception:
+            continue
+        if b2:
+            maxima.append(max(b2.values()))
+            for n, v in b2.items():
+                samples[n].append(v)
+    if maxima:
+        max_null, mean_null = max(maxima), statistics.fmean(maxima)
     bc0 = {n: bc[n] for n in (comps[0] if comps else G.nodes()) if n in bc}
     pct = percentiles(bc0, samples)
 
     rel_counts = Counter(r for _, _, r in kept)
+    typed_edges = set(kept)
     return {
         "nodes": G.number_of_nodes(),
         "edges_typed": len(kept),
@@ -317,7 +314,7 @@ def analyse(
         "betweenness_percentiles": {n: round(p, 1) for n, p in sorted(pct.items(), key=lambda x: -x[1])[:10]},
         "articulation_points": sorted(art),
         "reciprocal_ratio": round(
-            sum(1 for s, t, _ in kept if (t, s, _) in set((s, t, r) for s, t, r in kept)) / len(kept), 3
+            sum(1 for s, t, rel in kept if (t, s, rel) in typed_edges) / len(kept), 3
         ) if kept else 0.0,
     }
 
@@ -425,8 +422,8 @@ def render(d: dict) -> str:
     L.append(f"  components            {d['components']}")
     L.append(f"  largest component     {d['largest_component']} ({d['largest_share']:.0%})")
     L.append(f"  isolated nodes        {len(d['isolated'])} ({d['isolated_share']:.0%})")
-    L.append(f"  sinks (in=0, out>0)   {len(d['sinks'])}")
-    L.append(f"  sources (out=0, in>0) {len(d['sources'])}")
+    L.append(f"  sinks (out=0, in>0)   {len(d['sinks'])}")
+    L.append(f"  sources (in=0, out>0) {len(d['sources'])}")
     if d["avg_shortest_path"]:
         L.append(f"  avg shortest path     {d['avg_shortest_path']:.2f}")
     if d["clustering"] is not None:

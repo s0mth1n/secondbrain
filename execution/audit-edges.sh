@@ -22,9 +22,13 @@ import datetime
 import os
 import re
 import sys
+import stat
 from pathlib import Path
 
 vault = Path(sys.argv[1])
+if not vault.is_dir():
+    print(f"[ERROR] Edge audit incomplete: directory not found or not a directory: {vault}", file=sys.stderr)
+    raise SystemExit(2)
 _vocab_path = os.environ.get("EDGE_VOCAB") or ""
 if _vocab_path and Path(_vocab_path).is_file():
     valid_predicates = {
@@ -41,16 +45,39 @@ else:
 issues = []
 edges = []
 edge_keys = set()
+def markdown_paths(root):
+    def refuse(error):
+        print(f"[ERROR] Edge audit incomplete: cannot scan {error.filename}: {error}", file=sys.stderr)
+        raise SystemExit(2)
+    for directory, dirs, files in os.walk(root, onerror=refuse):
+        for name in dirs + files:
+            if name.endswith(".md"):
+                yield Path(directory) / name
+
+
 existing_targets = {
     path.stem
-    for path in vault.parent.rglob("*.md")
+    for path in markdown_paths(vault.parent)
     if path.name.lower() != "readme.md"
 }
 
-for path in sorted(vault.rglob("*.md")):
+for path in sorted(markdown_paths(vault)):
     if path.name.lower() == "readme.md":
         continue
-    text = path.read_text(encoding="utf-8", errors="replace")
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            print(f"[ERROR] Edge audit incomplete: non-regular Markdown source: {path}", file=sys.stderr)
+            raise SystemExit(2)
+        with os.fdopen(fd, 'r', encoding="utf-8", errors="replace", closefd=False) as source:
+            text = source.read()
+    except OSError as exc:
+        print(f"[ERROR] Edge audit incomplete: cannot read {path}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    finally:
+        if fd is not None:
+            os.close(fd)
     match = re.match(r"^---\n(.*?)\n---", text, re.DOTALL)
     if not match:
         continue
@@ -81,7 +108,15 @@ for path in sorted(vault.rglob("*.md")):
         confidence = ""
         j = i + 1
         while j < len(lines) and lines[j].startswith("    "):
-            key, value = lines[j].strip().split(":", 1)
+            child = lines[j].strip()
+            if not child or child.startswith("#"):
+                j += 1
+                continue
+            if ":" not in child:
+                issues.append(f"{path}:{j + 2}: malformed edge field (expected key: value)")
+                j += 1
+                continue
+            key, value = child.split(":", 1)
             value = value.strip().strip("\"'")
             if key == "rel":
                 predicate = value
@@ -95,7 +130,7 @@ for path in sorted(vault.rglob("*.md")):
                 confidence = value
             j += 1
 
-        location = f"{path}:{i + 1}"
+        location = f"{path}:{i + 2}"
         edges.append(location)
         edge_key = (str(path), target, predicate)
         if edge_key in edge_keys:

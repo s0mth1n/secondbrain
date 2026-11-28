@@ -46,7 +46,11 @@ if [[ ! -f "$NOTE" ]]; then
     elif [[ -f "${VAULT_DIR}/${NOTE}.md" ]]; then
         NOTE="${VAULT_DIR}/${NOTE}.md"
     else
-        CANDIDATE=$(find "${VAULT_DIR}/brain" -name "*${NOTE}*.md" 2>/dev/null | head -n 1 || true)
+        CANDIDATE=$(find "${VAULT_DIR}/brain" -name "*${NOTE}*.md" 2>/dev/null || true)
+        if [[ "$CANDIDATE" == *$'\n'* ]]; then
+            echo "Error: Source substring match is ambiguous or includes a newline in its path for '$NOTE'; use an exact note path." >&2
+            exit 2
+        fi
         if [[ -n "$CANDIDATE" && -f "$CANDIDATE" ]]; then
             NOTE="$CANDIDATE"
         else
@@ -87,8 +91,8 @@ if [[ -z "$TARGET" ]]; then
 fi
 
 # Validate and canonicalize the target before mutating frontmatter.
-if ! RESOLVED_TARGET=$("$SCRIPT_DIR/resolve-wikilink.sh" "$TARGET" "${VAULT_DIR}/brain" 2>/dev/null); then
-    echo "Target note not found: $TARGET" >&2
+if ! RESOLVED_TARGET=$("$SCRIPT_DIR/resolve-wikilink.sh" "$TARGET" "${VAULT_DIR}/brain"); then
+    echo "Target note not uniquely verified: $TARGET" >&2
     exit 1
 fi
 TARGET=$(realpath --relative-to="$VAULT_DIR" -- "$RESOLVED_TARGET")
@@ -169,7 +173,9 @@ print(f"Edge added to frontmatter: {predicate} -> {target}")
 PYEOF
 
 # Incrementally update FTS
-"${VAULT_DIR}/execution/build-fts.sh" --upsert "$NOTE" >/dev/null 2>&1 || true
+if ! "${VAULT_DIR}/execution/build-fts.sh" --upsert "$NOTE" >/dev/null; then
+    echo "[WARN] Canonical note saved, but index refresh failed; retrieval may be stale. Fix the reported index error and rebuild." >&2
+fi
 
 # Auto-commit only when the index was empty at entry. Never absorb a user's
 # staged work into a generated edge commit.

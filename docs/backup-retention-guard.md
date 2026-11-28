@@ -1,0 +1,11 @@
+# Retention cannot erase every backup
+
+Actual scratch runs with KEEP=0 and KEEP=-1 deleted the prior tarball and the newly completed backup, then returned zero with Backup complete and no remaining artifacts. KEEP=garbage triggered arithmetic errors hidden by process substitution but still returned zero. The retained assessment demonstrates these outcomes without touching a real vault.
+
+Before creating the backup directory or staging artifacts, require decimal digits with at least one nonzero digit and at most 18 significant digits. Strip leading zeros and convert explicitly base 10. This keeps KEEP+1 within signed 64-bit arithmetic and prevents shell arithmetic expressions or variable names from being interpreted. Leading-zero values now mean decimal rather than octal; 08 is accepted as eight and 0001 as one. The 18-digit cap is a conservative policy, not a measured capacity guarantee. The default/empty-environment fallback remains 14. Verify-only mode does not use retention and remains before this check.
+
+Two new focused tests pass: eleven invalid values with existing/absent backup directories return 2 before artifact/directory changes; positive one/leading-zero/eight/maximum controls create a readable new archive with the original note and retain/prune the old archive as expected. A separate actual Git control creates a bundle with KEEP=0001, fresh-clones exact HEAD/note bytes, and verifies it with irrelevant invalid KEEP in --verify mode. Baseline assertions fail. No candidate assertion failures or fixture faults.
+
+Full 276 modules: unittest 1093 (265 + 236 + 340 + 252), 2 skipped, 2 expected failures. Pytest 1090 passed (265 + 235 + 338 + 252), 2 skipped, 2 xfailed. Tests exclude inherited hooks-disabling Git configuration as documented in 283.
+
+This validates retention input only. Zero/negative/expression/oversized configurations now abort instead of creating or deleting backups, including when an operator intentionally wanted zero retention. Existing rotation discovery errors, newline-containing paths, timestamp ties, concurrent backup runs, multi-artifact publication ordering, remote-copy failure reporting and restoration policy are unchanged. Retention this large can still exhaust storage. No generalized recovery, live vault, timer, hook, network copy or platform-portability qualification.

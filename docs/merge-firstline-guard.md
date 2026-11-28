@@ -1,0 +1,13 @@
+# Refuse failed first-line classification
+
+The former head/grep predicate treated a first-line read/tool error as no frontmatter. A head wrapper failing only the first three frontmatter-classification calls caused 279 to return 0 with an empty metadata mapping, losing the original title and tags, while later reads/output assembly worked normally. An initial all-head-failure control returned 0 with stderr but happened to retain identical output, so that is not the data-loss reproduction. Both are retained. These are targeted tool-failure injections, not recorded disk incidents.
+
+The driver now reads each input first line once, checks status and caches whether it equals the exact LF fence. Failure returns 2 before audit/temp/output creation. Both extractors and final output fence decision use the cached booleans. This removes repeated fallible classification and preserves existing exact-fence semantics. It still uses head, not a new parser, and command substitution still strips trailing newlines; no general filename or binary-format redesign is intended.
+
+Focused tests inject first-line read failure in each input position with existing and absent output. They retain the injected diagnostic, return 2 and preserve output or leave it absent, keep inputs unchanged and create no audit-log directory. Pass-through head controls confirm exactly three classification reads and unchanged canonical frontmatter, plain text, empty input, 200KB first line and CRLF cases. Existing merge extraction-error, body-error, body-separator and key-order tests all pass (15 focused merge tests).
+
+An initial test incorrectly expected inline tags formatting to survive the existing YAML dumper. Both versions normalize it to block formatting. The failed focused/partition logs are retained and the fixture now uses the canonical block form; the affected partition was rerun. This is not a production formatting repair or a claim of original-byte preservation for all YAML.
+
+Limits: input changes after cached classification, head success with partial output, replacement with blocking FIFO, metadata extraction races, malformed YAML, output assembly/alias/unwritable/atomicity, logging/mktemp errors, resource limits, root/non-POSIX and user Git deployment remain separate. Cached classification can diverge from later reads under concurrent mutation; no concurrency guarantee. No live vaults or hooks touched.
+
+Full 265 modules in four partitions: unittest 1070 (221 + 396 + 243 + 210), 2 skipped, 2 expected failures. Pytest 1067 passed (219 + 395 + 243 + 210), 2 skipped, 2 xfailed. Focused merge 15 tests pass. No remaining candidate assertion failures.

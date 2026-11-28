@@ -1,0 +1,11 @@
+# Refuse failed merge input extraction
+
+The 276 input precheck does not catch a read failure after the check. A targeted cat wrapper that fails rc74 only when reading the original plain inputs, while forwarding output assembly normally, made 277 return rc0 and replace an existing result with an empty body. This is a fault-injection reproduction, not a recorded production I/O incident. A separate initial broad-cat failure returned 74 after emptying output; it is retained and is not the false-clean control.
+
+All six frontmatter/body extraction calls now check status, retain command stderr, print the failing input and phase, and return 2 before merging or output assembly. Earlier extraction temporary files and audit logging may exist; the EXIT trap removes the temporary directory. There is no claim of zero filesystem side effects. Input guards and ordinary merge policy are unchanged.
+
+Focused tests inject failures in cat plain-body extraction, frontmatter awk extraction and body awk extraction, in all three input positions, with existing and absent output. Eighteen shapes return 2, preserve existing result bytes or leave it absent, keep input bytes intact, retain injected diagnostics and clean temporary directories. Pass-through wrapper controls preserve exact plain and frontmatter bodies including thematic separators. Baseline does not meet the refusal/output guarantee, returning 0 or 1 after writing output in the injected cases. The initial targeted actual all-input cat failure separately captures false-clean rc0 and empty replacement.
+
+Limits: first-line head/grep detection is unchanged and may still classify read/tool failure as no frontmatter. The precheck race remains, including symlink replacement and later FIFO blocking. Output assembly, output path validation/aliasing/unwritable destinations, atomic replacement, log failures, mktemp failure, malformed metadata, concurrency and all possible resource errors are not fixed. No real faulty disk, root, user Git installation, live vault or hooks qualification.
+
+Full 263 modules in four partitions: unittest 1065 (242 + 337 + 220 + 266), 2 skipped, 2 expected failures. Pytest 1062 passed (240 + 336 + 220 + 266), 2 skipped, 2 xfailed. Focused two tests pass. No candidate assertion failures or fixture corrections in these tests.

@@ -48,6 +48,39 @@ class CaptureReviewTests(fixture.VaultCase):
         self.assertFalse((self.vault/'.secondbrain/capture-lifecycle.lock').exists())
         self.assertFalse((self.vault/'.secondbrain/vault.fts5.db').exists())
 
+    def test_falsey_nonstr_harness_title_refuses_before_claim_then_default_works(self):
+        for title in (None, [], 0):
+            with self.subTest(title=title):
+                with self.assertRaisesRegex(ValueError, 'title must be a string'):
+                    self.h.promote(str(self.vault), self.cid, 'note', 'safe-default', body='Reviewed', title=title)
+                self.assertFalse(list(self.vault.glob('brain/notes/*.md')))
+                self.assertEqual(self.read()['decision'], 'pending')
+                self.assertFalse(list((self.vault / '.secondbrain/capture-promotions').glob('*.json')))
+        result = self.h.promote(str(self.vault), self.cid, 'note', 'safe-default', body='Reviewed', title='')
+        self.assertEqual(result['write_outcome']['canonical'], 'written')
+        self.assertIn('title: "Safe Default"', (self.vault / result['path']).read_text())
+        self.assertEqual(self.read()['decision'], 'promoted')
+
+    def test_store_metadata_refusal_before_promotion_claim_without_note(self):
+        # Review's narrower title guard lets a trailing apostrophe through;
+        # generic store now refuses its lossy current title parser shape.
+        packet = self.packet(); packet['title'] = "Ends apostrophe'"
+        with self.assertRaises(ValueError): c.promote(str(self.vault), **packet)
+        self.assertFalse(list(self.vault.glob('brain/notes/*.md')))
+        self.assertEqual(self.read()['decision'], 'pending')
+        self.assertFalse(list((self.vault / '.secondbrain/capture-promotions').glob('*.json')))
+        with self.assertRaises(ValueError): c.promote(str(self.vault), **packet)
+
+    def test_degraded_promotion_preserves_outcome_and_one_use(self):
+        packet = self.packet()
+        (self.vault / '.secondbrain/vault.fts5.db').write_bytes(b'CORRUPT')
+        result = c.promote(str(self.vault), **packet)
+        self.assertEqual(result['write_outcome'], {'canonical': 'written', 'revision_log': 'failed', 'retrieval': 'failed'})
+        self.assertEqual(self.read()['decision'], 'promoted')
+        with self.assertRaises(ValueError): c.promote(str(self.vault), **packet)
+        self.assertEqual(len(list(self.vault.glob('brain/notes/*.md'))), 1)
+        self.assertIn(packet['body'], (self.vault / result['path']).read_text())
+
     def test_actual_synthetic_read_reviewed_note_and_ordinary_search(self):
         packet=self.packet()
         # The test supplies the selected explicit reviewed body, NOT a model

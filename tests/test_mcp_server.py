@@ -178,6 +178,31 @@ class ProtocolTests(McpServerMixin, unittest.TestCase):
 
 
 class ToolRoundTripTests(McpServerMixin, unittest.TestCase):
+    def test_unsafe_capture_metadata_tool_error_without_effects(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        before = {str(p.relative_to(self.vault)): p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+        payload, error = self.call_tool('memory_capture', {'type': 'note', 'slug': 'unsafe', 'title': 'Good', 'body': 'Body', 'tags': ['x\ntruth_state: superseded']})
+        self.assertTrue(error)
+        self.assertIn('error', payload)
+        after = {str(p.relative_to(self.vault)): p.read_bytes() for p in self.vault.rglob('*') if p.is_file()}
+        self.assertEqual(before, after)
+
+    def test_corrupt_sidecar_written_status_not_tool_error(self):
+        self.request("initialize", {"protocolVersion": "2025-06-18"})
+        note = self.vault / 'brain/lessons/existing.md'
+        note.write_text('Original')
+        import hashlib
+        revision = hashlib.sha256(note.read_bytes()).hexdigest()[:16]
+        side = self.vault / '.secondbrain'; side.mkdir(exist_ok=True)
+        (side / 'vault.fts5.db').write_bytes(b'CORRUPT')
+        payload, is_error = self.call_tool('memory_update', {'path': 'brain/lessons/existing.md', 'expected_revision': revision, 'append': 'only once'})
+        self.assertFalse(is_error, payload)
+        self.assertEqual(payload['write_outcome'], {'canonical': 'written', 'revision_log': 'failed', 'retrieval': 'failed'})
+        self.assertEqual(note.read_text().count('only once'), 1)
+        payload, is_error = self.call_tool('memory_update', {'path': 'brain/lessons/existing.md', 'expected_revision': revision, 'append': 'only once'})
+        self.assertTrue(is_error)
+        self.assertEqual(note.read_text().count('only once'), 1)
+
     def test_capture_search_read_update_roundtrip(self):
         self.request("initialize", {"protocolVersion": "2025-06-18"})
 

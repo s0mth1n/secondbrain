@@ -76,29 +76,6 @@ def load_vocabulary(vocab_path: Path) -> set[str]:
     return preds
 
 
-def split_frontmatter(text: str) -> tuple[list[str], str] | None:
-    """Return (fm_lines, tail) where `tail` starts at the CLOSING fence.
-
-    `tail` deliberately retains the closing `---` and everything after it, so
-    a rewrite can never silently drop the fence.
-
-    Two bugs were made and fixed here during the initial migration, both of
-    which silently corrupted 117 notes before the round-trip guard in
-    assert_faithful() was added:
-      1. `tail` originally excluded the closing fence, deleting it.
-      2. text[3] is the newline that follows the opening `---`, so slicing
-         from 3 injected a blank line after the fence.
-    """
-    if not text.startswith("---"):
-        return None
-    end = text.find("\n---", 3)
-    if end == -1:
-        return None
-    fm_text = text[3:end]
-    if fm_text.startswith("\n"):  # consume the newline after the opening fence
-        fm_text = fm_text[1:]
-    return fm_text.split("\n"), text[end + 1 :]
-
 def note_generated_date(fm: list[str]) -> str | None:
     """Find `generated.at:` in the frontmatter and return its YYYY-MM-DD date."""
     for i, line in enumerate(fm):
@@ -110,198 +87,97 @@ def note_generated_date(fm: list[str]) -> str | None:
     return None
 
 
-def locate_links_block(fm: list[str]) -> tuple[int, int] | None:
-    """Return (start, end_exclusive) line range of the `links:` block.
+def migration_plan(path: Path, vocabulary: set[str]):
+    """Plan one conservative migration without touching source bytes."""
+    import datetime
+    import json
+    import math
+    import frontmatter
+    from repair_yaml import parse_mapping
 
-    Two notes in the vault had a malformed final edge whose `- target:` sat at
-    column 0 instead of column 2:
-
-        links:
-          - target: brain/lessons/foo.md
-            rel: references
-        - target: "2026-09-03-bar"     <- column 0, breaks the list
-            rel: informs
-        tags:
-
-    A naive "block ends at the first non-indented line" scan stops before that
-    orphan, leaving it untyped and unaudited. So the scan continues across a
-    column-0 `- target:` and the indented keys that follow it. render_edges()
-    then re-indents it, which also repairs the malformed YAML.
-    """
-    start = None
-    for i, line in enumerate(fm):
-        if re.match(r"^links:\s*(\[\]\s*)?$", line):
-            if re.match(r"^links:\s*\[\]", line):
-                return None  # empty list, nothing to migrate
-            start = i
-            break
-    if start is None:
+    raw = frontmatter.source_bytes(path)
+    parts = frontmatter.read_for_repair(path, raw)
+    if parts is None:
         return None
-    end = len(fm)
-    j = start + 1
-    while j < len(fm):
-        line = fm[j]
-        if line and not line[0].isspace():
-            # Only keep absorbing if this is an orphan edge, not the next key.
-            if re.match(r"^-\s+target:", line):
-                j += 1
-                continue
-            end = j
-            break
-        j += 1
-    return (start, end)
-
-
-def parse_edges(block: list[str]) -> tuple[list[dict[str, str]], bool] | None:
-    """Parse a links block into ordered edge dicts.
-
-    Handles two on-disk generations, which are sometimes mixed in one block:
-      v0.1  - "[[some-slug]]"           (bare wikilink string, untyped)
-      v0.2  - target: / rel: / source: (typed, unprovenanced)
-
-    Returns (edges, had_legacy) or None if the block is unparseable.
-    """
-    edges: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
-    had_legacy = False
-    for line in block:
-        m = re.match(r"^\s*-\s*target:\s*(.+?)\s*$", line)
-        if m:
-            current = {"target": m.group(1).strip().strip("\"'")}
-            edges.append(current)
-            continue
-        # Legacy v0.1 entry: - "[[slug]]" (optionally quoted, aliased, or anchored)
-        m = re.match(r"""^\s*-\s*["']?\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]["']?\s*$""", line)
-        if m:
-            slug = m.group(1).strip()
-            if slug:
-                edges.append({"target": slug})
-                current = None
-                had_legacy = True
-                continue
-        m = re.match(r"^\s+(\w+):\s*(.*?)\s*$", line)
-        if m and current is not None:
-            key = KEY_ALIASES.get(m.group(1), m.group(1))
-            current[key] = m.group(2).strip().strip("\"'")
-            continue
-        if line.strip() and not line.startswith((" ", "\t")):
-            return None
-    return (edges, had_legacy) if edges else None
-
-def render_edges(edges: list[dict[str, str]], valid_from: str | None) -> list[str]:
-    out = ["links:"]
-    for edge in edges:
-        source = edge.get("source_id", "").strip() or SENTINEL_SOURCE_ID
-        confidence = edge.get("confidence", "").strip()
-        if not confidence:
-            confidence = CONFIDENCE_RECORDED if source != SENTINEL_SOURCE_ID else CONFIDENCE_UNRECORDED
-        vf = edge.get("valid_from", "").strip() or valid_from or SENTINEL_SOURCE_ID
-        out.append(f"  - target: {edge['target']}")
-        out.append(f"    rel: {edge.get('rel', 'related_to')}")
-        out.append(f"    source_id: {source}")
-        out.append(f"    valid_from: {vf}")
-        out.append(f"    confidence: {confidence}")
-    return out
-
-def fence_count(text: str) -> int:
-    return sum(1 for line in text.splitlines() if line.strip() == "---")
-
-
-def assert_faithful(old: str, new: str, fm: list[str], tail: str, path: Path, report: list[str]) -> None:
-    """Refuse to write unless the rewrite changed ONLY the links block.
-
-    Two silent corruptions of 117 notes were made and caught during the
-    initial migration: a dropped closing `---` fence, and an injected blank
-    line after the opening fence. The byte-identity invariant below catches
-    both classes, plus anything else stray. Raises SystemExit rather than
-    writing a corrupted vault.
-    """
-    problems = []
-    # Strongest invariant: rebuilding with the ORIGINAL frontmatter must
-    # reproduce the original file byte-for-byte.
-    if "---\n" + "\n".join(fm) + "\n" + tail != old:
-        problems.append("round-trip of unmodified frontmatter is not byte-identical")
-    if fence_count(old) != fence_count(new):
-        problems.append(f"fence count {fence_count(old)} -> {fence_count(new)}")
-    if not new.startswith("---\n"):
-        problems.append("missing opening fence")
-    if "\n---" not in new[3:]:
-        problems.append("missing closing fence")
-    if not new.endswith(tail):
-        problems.append("body after frontmatter changed")
-    if problems:
-        report.append(f"  ABORT (round-trip guard): {path}: {'; '.join(problems)}")
-        raise SystemExit(1)
-
-
-def migrate_file(path: Path, vocabulary: set[str], apply: bool, report: list[str]) -> int:
-    text = path.read_text(encoding="utf-8")
-    split = split_frontmatter(text)
-    if split is None:
-        return 0
-    fm, tail = split
-    span = locate_links_block(fm)
-    if span is None:
-        return 0
-    start, end = span
-    parsed = parse_edges(fm[start + 1 : end])
-    if parsed is None:
-        report.append(f"  SKIP (unparseable links block): {path}")
-        return 0
-    edges, had_legacy = parsed
-    valid_from = note_generated_date(fm)
-    new_block = render_edges(edges, valid_from)
-
-    if fm[start:end] == new_block:
-        return 0  # already migrated - idempotent
-
-    rel = path.relative_to(path.parents[1])
-    for edge in edges:
-        if edge.get("rel") and edge["rel"] not in vocabulary:
-            report.append(f"  OFF-VOCAB rel '{edge['rel']}' in {rel}")
-    if had_legacy:
-        report.append(f"  LEGACY v0.1 wikilink entries -> typed related_to edges: {rel}")
-    report.append(
-        f"  {'WOULD MIGRATE' if not apply else 'MIGRATED'} {rel} ({len(edges)} edge(s))"
-    )
-
-    if apply:
-        rebuilt = fm[:start] + new_block + fm[end:]
-        new_text = "---\n" + "\n".join(rebuilt) + "\n" + tail
-        # Round-trip guard: the rewrite must preserve both fences and every
-        # line outside the links block. Abort rather than write a corrupt note.
-        assert_faithful(text, new_text, fm, tail, path, report)
-        path.write_text(new_text, encoding="utf-8")
-    return 1
-    span = locate_links_block(fm)
-    if span is None:
-        return 0
-    start, end = span
-    parsed = parse_edges(fm[start + 1 : end])
-    if parsed is None:
-        report.append(f"  SKIP (unparseable links block): {path}")
-        return 0
-    edges, had_legacy = parsed
-    valid_from = note_generated_date(fm)
-    new_block = render_edges(edges, valid_from)
-
-    if fm[start:end] == new_block:
-        return 0  # already migrated - idempotent
-
-    rel = path.relative_to(path.parents[1])
-    for edge in edges:
-        if edge.get("rel") and edge["rel"] not in vocabulary:
-            report.append(f"  OFF-VOCAB rel '{edge['rel']}' in {rel}")
-    if had_legacy:
-        report.append(f"  LEGACY v0.1 wikilink entries -> typed related_to edges: {rel}")
-    report.append(
-        f"  {'WOULD MIGRATE' if not apply else 'MIGRATED'} {rel} ({len(edges)} edge(s))"
-    )
-
-    if apply:
-        rebuilt = fm[:start] + new_block + fm[end:]
-        path.write_text("---\n" + "\n".join(rebuilt) + body, encoding="utf-8")
-    return 1
+    fm, tail = parts
+    metadata = "\n".join(fm)
+    data, node = parse_mapping(metadata)
+    if 'links' not in data or data['links'] == []:
+        return None
+    if not isinstance(data['links'], list):
+        raise ValueError('links must be a YAML sequence')
+    link_node = next(value for key, value in node.value if key.value == 'links')
+    # Preserve every byte outside the links value. A top-level block links
+    # key on its own line is the supported rewrite boundary, not a regex hit.
+    start = link_node.start_mark.line - 1
+    if (start < 0 or fm[start].strip() != 'links:' or fm[start] != 'links:'
+            or link_node.flow_style):
+        raise ValueError('Only a top-level block links sequence is supported')
+    following = [key.start_mark.line for key, _ in node.value
+                 if key.start_mark.line > start]
+    end = min(following) if following else len(fm)
+    # The textual replacement intentionally refuses comments within its span,
+    # rather than silently discarding information attached to a legacy edge.
+    if any('#' in line for line in fm[start:end]):
+        raise ValueError('Comments or hash-containing links need manual migration')
+    migrated = []
+    notices = []
+    for edge in data['links']:
+        if isinstance(edge, str):
+            match = re.fullmatch(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]", edge)
+            if match is None or not match.group(1).strip():
+                raise ValueError('Legacy links must be nonempty wikilink strings')
+            current = {'target': match.group(1).strip()}
+        elif isinstance(edge, dict):
+            if set(edge) - set(FIELD_ORDER) - set(KEY_ALIASES):
+                raise ValueError('Unknown edge fields need manual migration')
+            current = dict(edge)
+            for old, new in KEY_ALIASES.items():
+                if old in current:
+                    if new in current:
+                        raise ValueError('Conflicting legacy and current edge keys')
+                    current[new] = current.pop(old)
+        else:
+            raise ValueError('Each edge must be a mapping or legacy wikilink')
+        for field in ('target', 'rel', 'source_id'):
+            if field in current and (not isinstance(current[field], str) or not current[field].strip()):
+                raise ValueError(f'{field} must be a nonempty string')
+        if 'target' not in current:
+            raise ValueError('Each edge requires a target')
+        current.setdefault('rel', 'related_to')
+        current.setdefault('source_id', SENTINEL_SOURCE_ID)
+        current.setdefault('valid_from', note_generated_date(fm) or SENTINEL_SOURCE_ID)
+        vf = current['valid_from']
+        if isinstance(vf, datetime.date):
+            current['valid_from'] = vf.isoformat()
+        elif not isinstance(vf, str) or not vf.strip():
+            raise ValueError('valid_from must be a nonempty date string')
+        current.setdefault('confidence', float(CONFIDENCE_UNRECORDED if current['source_id'] == SENTINEL_SOURCE_ID else CONFIDENCE_RECORDED))
+        confidence = current['confidence']
+        if isinstance(confidence, bool) or not isinstance(confidence, (int, float)) or not math.isfinite(confidence):
+            raise ValueError('confidence must be a finite number')
+        if current['rel'] not in vocabulary:
+            notices.append(f"Off-vocabulary rel retained: {current['rel']}")
+        migrated.append(current)
+    block = ['links:']
+    for edge in migrated:
+        for index, field in enumerate(FIELD_ORDER):
+            value = json.dumps(edge[field], ensure_ascii=False, allow_nan=False)
+            block.append(('  - ' if index == 0 else '    ') + field + ': ' + value)
+    rebuilt = fm[:start] + block + fm[end:]
+    expected = dict(data)
+    expected['links'] = migrated
+    actual, _ = parse_mapping("\n".join(rebuilt))
+    if actual != expected:
+        raise ValueError('Unexpected semantic change during migration')
+    text = raw.decode('utf-8')
+    frontmatter.verify_roundtrip(text)
+    replacement = frontmatter.join(rebuilt, tail).encode('utf-8')
+    if frontmatter.fence_count(text) != frontmatter.fence_count(replacement.decode('utf-8')):
+        raise ValueError('Migration changes fence count')
+    if replacement == raw:
+        return None
+    return path, raw, replacement, ['Migrated provenance edge schema'] + notices
 
 
 def main() -> int:
@@ -319,20 +195,32 @@ def main() -> int:
         raise SystemExit(f"Not a vault: {brain} does not exist")
 
     vocabulary = load_vocabulary(Path(args.vocab))
-    report: list[str] = []
-    changed = 0
+    plans = []
+    unsupported = []
     for path in sorted(brain.rglob("*.md")):
-        changed += migrate_file(path, vocabulary, args.apply, report)
-
-    mode = "APPLY" if args.apply else "CHECK"
-    print(f"[{mode}] OKF v0.2 edge migration — {changed} note(s) need migration")
-    for line in report:
-        print(line)
-    if not args.apply and changed:
-        print(f"\n  Run again with --apply to migrate {changed} note(s).")
-    if args.check and changed:
+        try:
+            plan = migration_plan(path, vocabulary)
+            if plan is not None:
+                plans.append(plan)
+        except (ValueError, OSError) as exc:
+            unsupported.append((path, str(exc)))
+    print(f"[{'APPLY' if args.apply else 'CHECK'}] edge migration: {len(plans)} note(s) need migration")
+    if unsupported:
+        for path, reason in unsupported:
+            print(f"[SKIP] {reason}: {path.relative_to(vault)}", file=sys.stderr)
+        print('Refusing migration: unsupported notes need review; no files written.', file=sys.stderr)
         return 1
-    return 0
+    if args.apply:
+        from repair_io import apply_plans
+        if not apply_plans(plans, vault):
+            return 1
+        print(f'  Wrote {len(plans)} note(s).')
+    else:
+        for path, _, _, notices in plans:
+            print(f'  WOULD MIGRATE {path.relative_to(vault)}')
+            for notice in notices:
+                print(f'    {notice}')
+    return 1 if args.check and plans else 0
 
 
 if __name__ == "__main__":

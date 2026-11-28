@@ -73,6 +73,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import sqlite3
 import os
 import re
 import shutil
@@ -109,6 +110,7 @@ DEFAULTS = {
     "hooks": True,
     "capture": True,
     "recall": True,
+    "recall_require_prose_match": False,  # opt-in delivered-excerpt lexical gate
     "context_max_tokens": 1200,
     "user_context_chars": 1200,
     "recall_limit": 3,
@@ -457,8 +459,9 @@ def build_start_context(vault, cwd="", cfg=None, agent="harness"):
             pass
     project = project_name(cwd)
     try:
-        proc = _run([sys.executable, str(_script_dir / "context.py"), project,
-                     "--agent", agent, "--max-tokens", str(cfg["context_max_tokens"])], vault)
+        proc = _run([sys.executable, str(_script_dir / "context.py"),
+                     "--agent=" + agent, "--max-tokens", str(cfg["context_max_tokens"]),
+                     "--", project], vault)
         if proc.returncode == 0 and proc.stdout.strip():
             parts.append(proc.stdout.strip())
     except (OSError, subprocess.SubprocessError) as exc:
@@ -543,6 +546,21 @@ def _recall_source_matches(vault, rel_path, fingerprint):
         return False
 
 
+def _recall_prose_matches(query, excerpt):
+    """Opt-in lexical gate over delivered excerpt only, not entailment."""
+    if not query or not excerpt:
+        return False
+    terms = ['"' + word.replace('"', '""') + '"*' for word in query.split()]
+    try:
+        with sqlite3.connect(':memory:') as conn:
+            conn.execute("CREATE VIRTUAL TABLE prose USING fts5(content,tokenize='porter unicode61')")
+            conn.execute('INSERT INTO prose VALUES(?)', (excerpt,))
+            return conn.execute('SELECT 1 FROM prose WHERE prose MATCH ?',
+                                (' OR '.join(terms),)).fetchone() is not None
+    except (sqlite3.Error, UnicodeError):
+        return False
+
+
 def recall(vault, prompt, cfg=None):
     """Curated-notes recall for a prompt. Never reads raw captures."""
     cfg = cfg or load_config(vault)
@@ -552,7 +570,7 @@ def recall(vault, prompt, cfg=None):
     if not query:
         return ""
     try:
-        proc = _run(["bash", str(_script_dir / "search-fts.sh"), query, "--format", "json",
+        proc = _run(["bash", str(_script_dir / "search-fts.sh"), "--query", query, "--format", "json",
                      "--limit", str(cfg["recall_limit"]), "--status", "active",
                      "--source-fingerprint"], vault)
         hits = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else []
@@ -594,7 +612,10 @@ def recall(vault, prompt, cfg=None):
         snip = h.get("snippet") or h.get("excerpt") or h.get("summary") or ""
         snippet = " ".join(str(snip).split())[:240]
         room = budget - used - len(base) - 3
-        line = base + (": " + snippet[:room] if snippet and room > 0 else "")
+        delivered = snippet[:room] if snippet and room > 0 else ""
+        if cfg.get("recall_require_prose_match", False) and not _recall_prose_matches(query, delivered):
+            continue
+        line = base + (": " + delivered if delivered else "")
         lines.append(line)
         used += len(line) + 1
     return header + "\n".join(lines) if lines else ""
@@ -1163,6 +1184,10 @@ def promote(vault, cid, note_type, slug, body=None, title="", actor="human-revie
         if note_type.lower() not in store.OKF_TYPES:
             raise ValueError(f"unknown type: {note_type}")
         store._validate_slug(re.sub(r"^\d{4}-\d{2}-\d{2}-", "", slug or ""))
+        if not isinstance(title, str):
+            raise ValueError("title must be a string")
+        effective_title = title or re.sub(r"^\d{4}-\d{2}-\d{2}-", "", slug).replace("-", " ").title()
+        store._validate_capture_metadata(effective_title, [note_type.lower()])
         if body is None:
             body = ("Promoted from raw capture {} ({}, {}). Review and rewrite before relying on it.\n\n"
                     "> {}\n\n> {}").format(cid, rec.get("harness"), rec.get("ts"),

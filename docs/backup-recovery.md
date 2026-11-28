@@ -65,3 +65,60 @@ restore, content completeness or off-device safety. Synthetic tests exercise
 restore/rebuild/continued writes, committed WAL rows, source-writer blocking,
 private contents/exclusions and failure cleanup; they are not a real-user
 restore or external-destination test.
+
+## History worker deadline
+
+On Linux, the history export runs in a private forked worker. A 60-second wall
+deadline covers SQLite source open, online backup and table export, including a
+FIFO substituted after preflight. On timeout or handled interruption, the parent
+kills and reaps its own worker before removing its owned staging and releasing
+the vault lock. The worker closes the inherited vault-lock descriptor. Only the
+parent publishes the finished history export; prior destinations survive failure.
+No name-based process killing or startup temporary-directory sweep is used.
+
+A Linux parent-death signal kills the worker if its parent disappears. An
+uncatchable parent kill or machine failure can leave private mode0700 staging;
+it cannot run Python cleanup. This does not promise cleanup after SIGKILL or
+power loss. An ordinary SIGTERM/SIGHUP during the monitored worker is handled
+for cleanup. The deadline is not a deadline on the later whole-vault tar scan,
+lock acquisition or Git bundle step. Fork isolation is for the existing
+single-process CLI path, not a new multithreaded service embedding guarantee.
+The existing observed-path-replacement checks remain, not arbitrary ABA safety.
+
+## Observed file scan changes
+
+Working-tree tar reads use no-follow, nonblocking regular-file descriptors and
+compare device/inode, mode, size, mtime and ctime before and after reading. An
+observed path replacement or file/directory change aborts before replacing the
+archive. This avoids silently publishing truncated or mixed content from a
+known stat/read race. Existing exclusion selection and symlink/hardlink entries
+are retained; symlinks are archived as links, never intentionally followed.
+
+This is per-entry observation under the cooperative lock, not a coherent
+snapshot of arbitrary external edits across the whole vault. It does not claim
+hostile parent-directory/ABA protection, a read deadline on failing storage, or
+no changes after an entry's checks finish. An external change can now refuse a
+backup that the old tar walk might have published; prior archives remain intact.
+
+## One bounded retry for an observed scan change
+
+The archive helper makes at most two complete attempts, only when the checked
+file scan raises its explicit SourceChanged error. It discards the failed
+attempt, including its history staging, and starts a fresh online history
+snapshot and file scan under the same cooperative lock. A warning reports the
+single retry; success reports attempt 1/2 or 2/2. Two detected changes refuse
+publication with a clear failure and leave the old archive untouched. Shell
+rotation still runs only after successful artifact publication.
+
+A transient atomic editor save or root temporary-file create/remove can recover
+on the second attempt. Sustained churn can still refuse every scheduled backup;
+this does not silently ignore temp names or weaken any metadata checks.
+Existing excluded-directory child writes normally do not alter root metadata,
+while creating/removing an excluded root directory does. Exclusions are unchanged.
+Corrupt history, permission/storage errors, history timeout and unknown failures
+are not retried. Disappearance errors not explicitly classified as SourceChanged
+are not retried either. The retry is a fixed count, not an infinite loop or a
+whole-operation deadline. It can double history work, scan work and lock hold,
+including up to two history-worker deadlines; storage/kernel stalls retain their
+previous limits. This remains per-entry observation, not whole-vault external
+snapshot coherence.

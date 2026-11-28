@@ -1,0 +1,9 @@
+# Empty verification forms in triage
+
+Parent 329 treats root verified: [] with a trailing comment, a spaced empty list, and a comment-only value as evidence of verification. The earlier synthetic assessment reproduced each omission and its status-0 all-verified banner; plain [] correctly entered the queue. These are legacy classifier defects, not regressions from incomplete-scan reporting.
+
+List mode now normalizes only unmistakably empty forms: a value starting with # becomes empty, and an empty bracket pair containing spaces/tabs with an optional whitespace-separated trailing comment becomes []. These then follow the existing empty-field block-child scan. A genuine block by entry following a comment-only verified line remains recognized. Quoted values, nonempty lists/scalars and an adjacent unseparated # retain their old classification. No general YAML parsing, verifier authenticity or complete verification guarantee is added. Duplicate-root, null/false/quoted-empty semantics, child parsing, the 4000-character bound and filesystem observation limits remain. Incomplete classification still returns 2 under 329's contract.
+
+One new test runs both explicit --list and no-argument list mode over twelve sources. Six empty/comment forms must be listed; quoted double/single scalar controls, nonempty list/scalar, adjacent-comment legacy literal and genuine block entry remain excluded. It checks exact queue count and byte-identical sources. Parent 329 fails; candidate passes. No fixture faults or candidate failures.
+
+Full 313-module results: unittest 1,158 tests (2 skipped, 2 expected failures); pytest 1,155 passed, 2 skipped, 2 xfailed. Four partitions with inherited hook Git configuration unset. No live vault, rollout, push or publication. Independent exact-candidate review required before local adoption.

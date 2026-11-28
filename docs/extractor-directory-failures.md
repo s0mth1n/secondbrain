@@ -1,0 +1,5 @@
+# Extractor directory discovery failures
+
+Directory extraction collects a NUL-delimited `find` list before emitting links or a CSV header. A failed `find`, including failure after partial filenames, now exits 2 with no extraction output. The validator's existing extractor-failure handling then refuses a complete audit. A real unreadable no-link subtree that previously produced a clean validation now returns incomplete validation in the tested POSIX permission case.
+
+Successful file selection and order remain those of the existing `find` command. File mode is unchanged. Directory mode adds a temporary filename-list file proportional to path data, with normal EXIT cleanup and a writable temporary-directory dependency. SIGKILL may leave that list. This is a traversal-completion check for explicit `find` failure, not a snapshot or containment guarantee. File replacement/deletion after listing, silent read errors, device/filesystem stalls, alias/parser limits and concurrent changes remain separate limitations.

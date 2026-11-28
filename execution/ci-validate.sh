@@ -23,13 +23,28 @@ echo ""
 # 1. Wikilink validation
 echo "1. Wikilink Validation..."
 TMP_WL=$(mktemp)
+TMP_EDGE=""
+TMP_GRAPH_ERR=""
+cleanup_ci_reports() {
+    rm -f -- "$TMP_WL"
+    if [[ -n "$TMP_EDGE" ]]; then rm -f -- "$TMP_EDGE"; fi
+    if [[ -n "$TMP_GRAPH_ERR" ]]; then rm -f -- "$TMP_GRAPH_ERR"; fi
+}
+trap cleanup_ci_reports EXIT
 if "$EXEC_DIR/validate-wikilinks.sh" "$VAULT_PATH" --summary > "$TMP_WL" 2>&1; then
     echo "   [OK] Wikilinks valid"
 else
+    WL_RC=$?
     sed 's/^/   /' "$TMP_WL"
-    echo "   [WARN] Wikilink validation had issues (see above)"
-    HAS_WARNINGS=1
-    if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
+    if [[ $WL_RC -eq 1 ]]; then
+        echo "   [WARN] Wikilink validation had issues (see above)"
+        HAS_WARNINGS=1
+        if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
+    else
+        echo "   [FAIL] Wikilink validation incomplete (exit $WL_RC)"
+        HAS_ERRORS=1
+        EXIT_CODE=2
+    fi
 fi
 rm -f "$TMP_WL"
 
@@ -47,8 +62,9 @@ echo "2. Orphan Detection..."
 # Fix: match the literal "[[<slug>" prefix with --fixed-strings, so
 # metacharacters in a filename are inert. The trailing `]]` or `|alias` is
 # deliberately not required, so both [[slug]] and [[slug|Label]] count.
+ORPHAN_RC=0
 ORPHANS=$("$PYTHON_BIN" - "$VAULT_PATH" "$VAULT_ROOT" <<'PYEOF'
-import os, sys, re
+import os, sys, re, stat
 vault_path, vault_root = sys.argv[1], sys.argv[2]
 inbound = set()
 link_pattern = re.compile(r"\[\[([^]|#\n]+)")
@@ -56,8 +72,14 @@ for root, dirs, files in os.walk(vault_root):
     dirs[:] = [d for d in dirs if not d.startswith(".")]
     for f in files:
         if f.endswith(".md"):
+            fd = None
             try:
-                with open(os.path.join(root, f), "r", encoding="utf-8", errors="ignore") as fp:
+                source_path = os.path.join(root, f)
+                fd = os.open(source_path, os.O_RDONLY | os.O_NONBLOCK)
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    print(f"Orphan detection incomplete: non-regular Markdown source: {source_path}", file=sys.stderr)
+                    raise SystemExit(2)
+                with os.fdopen(fd, "r", encoding="utf-8", errors="ignore", closefd=False) as fp:
                     for line in fp:
                         if "[[" in line:
                             for m in link_pattern.finditer(line):
@@ -68,6 +90,9 @@ for root, dirs, files in os.walk(vault_root):
                                 inbound.add(stem)
             except OSError:
                 pass
+            finally:
+                if fd is not None:
+                    os.close(fd)
 
 for root, dirs, files in os.walk(vault_path):
     dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -77,7 +102,14 @@ for root, dirs, files in os.walk(vault_path):
             if stem not in inbound:
                 print(os.path.join(root, f))
 PYEOF
-)
+) || ORPHAN_RC=$?
+if [[ $ORPHAN_RC -ne 0 ]]; then
+    echo "   [FAIL] Orphan detection incomplete (exit $ORPHAN_RC); remaining checks NOT run"
+    echo ""
+    echo "=== Summary ==="
+    echo "[FAIL] Validation incomplete"
+    exit 2
+fi
 
 ORPHAN_COUNT=0
 if [[ -n "$ORPHANS" ]]; then
@@ -86,7 +118,7 @@ fi
 
 if [[ $ORPHAN_COUNT -gt 0 ]]; then
     echo "   [FAIL] $ORPHAN_COUNT orphan note(s) (no incoming links):"
-    echo "$ORPHANS" | head -n 20 | sed 's/^/      /'
+    printf '%s\n' "$ORPHANS" | awk 'NR <= 20 {print "      " $0}'
     if [[ $ORPHAN_COUNT -gt 20 ]]; then
         echo "      ... and $((ORPHAN_COUNT - 20)) more"
     fi
@@ -216,7 +248,7 @@ PYEOF
 if [[ -n "$FM_ERRORS" ]]; then
     FM_ERR_COUNT=$(echo "$FM_ERRORS" | grep -o 'COUNT:[0-9]*' | cut -d: -f2 || echo 0)
     echo "   [FAIL] $FM_ERR_COUNT note(s) have invalid OKF frontmatter schema:"
-    echo "$FM_ERRORS" | grep '^  ' | head -n 20 | sed 's/^/   /'
+    printf '%s\n' "$FM_ERRORS" | awk '/^  / {if (++n <= 20) print "   " $0}'
     HAS_ERRORS=1
     EXIT_CODE=2
 else
@@ -261,14 +293,22 @@ fi
 
 # 6. Edge & Provenance Audit
 echo "6. Edge & Provenance Check..."
-if "$EXEC_DIR/audit-edges.sh" "$VAULT_PATH" > /tmp/audit_edges_out.txt 2>&1; then
+TMP_EDGE=$(mktemp)
+if "$EXEC_DIR/audit-edges.sh" "$VAULT_PATH" > "$TMP_EDGE" 2>&1; then
     echo "   [OK] Edge provenance valid"
 else
-    sed 's/^/   /' /tmp/audit_edges_out.txt
-    HAS_WARNINGS=1
-    if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
+    EDGE_RC=$?
+    sed 's/^/   /' "$TMP_EDGE"
+    if [[ $EDGE_RC -eq 1 ]]; then
+        HAS_WARNINGS=1
+        if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
+    else
+        echo "   [FAIL] Edge provenance audit incomplete (exit $EDGE_RC)"
+        HAS_ERRORS=1
+        EXIT_CODE=2
+    fi
 fi
-rm -f /tmp/audit_edges_out.txt
+rm -f -- "$TMP_EDGE"
 
 # 7. Large files (>500KB in brain, >100KB in context)
 echo "7. Large File Check..."
@@ -369,33 +409,33 @@ PYEOF
 )
 
 if [[ -n "$ISLANDS" ]]; then
-    if echo "$ISLANDS" | grep -q 'PLACEHOLDERS:'; then
+    if echo "$ISLANDS" | awk '/PLACEHOLDERS:/ {found=1} END {exit !found}'; then
         echo "   [FAIL] Notes found containing forbidden placeholder wikilinks [[slug]]:"
         echo "$ISLANDS" | grep '\[PLACEHOLDER\]' | sed 's/^/   /'
         HAS_ERRORS=1
         EXIT_CODE=2
     fi
-    if echo "$ISLANDS" | grep -q 'ISLANDS:'; then
+    if echo "$ISLANDS" | awk '/ISLANDS:/ {found=1} END {exit !found}'; then
         ISLAND_COUNT=$(echo "$ISLANDS" | grep -o 'ISLANDS:[0-9]*' | cut -d: -f2 || echo 0)
         echo "   [WARN] $ISLAND_COUNT note(s) currently have 0 body [[wikilinks]]:"
-        echo "$ISLANDS" | grep '\[ISLAND\]' | head -n 5 | sed 's/^/   /'
+        printf '%s\n' "$ISLANDS" | awk '/\[ISLAND\]/ {if (++n <= 5) print "   " $0}'
         if [[ ${ISLAND_COUNT:-0} -gt 5 ]]; then
             echo "      ... and $((ISLAND_COUNT - 5)) more"
         fi
         HAS_WARNINGS=1
         if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
     fi
-    if ! echo "$ISLANDS" | grep -q 'ISLANDS:'; then
+    if ! echo "$ISLANDS" | awk '/ISLANDS:/ {found=1} END {exit !found}'; then
         echo "   [OK] All notes have body wikilinks and no placeholder links"
     fi
 fi
 
 # 8b. Content Check: notes that carry no information.
 echo "8b. Substantive Content Check..."
-if echo "$ISLANDS" | grep -q 'STUBS:'; then
+if echo "$ISLANDS" | awk '/STUBS:/ {found=1} END {exit !found}'; then
     STUB_COUNT=$(echo "$ISLANDS" | grep -o 'STUBS:[0-9]*' | cut -d: -f2 || echo 0)
     echo "   [WARN] $STUB_COUNT note(s) contain almost no content (<8 prose words):"
-    echo "$ISLANDS" | grep '\[STUB\]' | head -n 10 | sed 's/^/   /'
+    printf '%s\n' "$ISLANDS" | awk '/\[STUB\]/ {if (++n <= 10) print "   " $0}'
     if [[ ${STUB_COUNT:-0} -gt 10 ]]; then
         echo "      ... and $((STUB_COUNT - 10)) more"
     fi
@@ -421,8 +461,13 @@ elif [[ $CF_RC -eq 1 ]]; then
     echo "$CF_OUT"
     HAS_WARNINGS=1
     if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
-else
+elif [[ $CF_RC -eq 0 ]]; then
     echo "   [OK] Truth-state and conflict audit clean"
+else
+    echo "   [FAIL] Truth-state and conflict audit incomplete (exit $CF_RC):"
+    printf '%s\n' "$CF_OUT"
+    HAS_ERRORS=1
+    EXIT_CODE=2
 fi
 
 # 9b. Knowledge-graph structure (networkx)
@@ -433,26 +478,23 @@ fi
 # that ci-validate never evaluated. Structure is a FAIL-level concern; the
 # advisory articulation/sigma notes stay advisory.
 echo "9b. Knowledge Graph Structure..."
-GH_PY=""
-for cand in "${SB_GRAPH_HEALTH_PY:-}" "${VAULT_ROOT}/.venv/bin/python" python3; do
-    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import networkx" >/dev/null 2>&1; then
-        GH_PY="$cand"; break
-    fi
-done
-if [[ -z "$GH_PY" ]]; then
-    echo "   [WARN] networkx unavailable; graph structure not checked (pip install networkx)"
-    HAS_WARNINGS=1
-    if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
+# An explicit graph runtime must not silently fall back to another Python.
+# Otherwise a missing or broken dependency can be hidden by a different env.
+GH_PY="${SB_GRAPH_HEALTH_PY:-$PYTHON_BIN}"
+if ! command -v "$GH_PY" >/dev/null 2>&1 || ! "$GH_PY" -c "import networkx" >/dev/null 2>&1; then
+    echo "   [FAIL] graph-health runtime or networkx unavailable; graph structure NOT checked"
+    echo "          Install requirements.txt in the selected runtime: $GH_PY"
+    HAS_ERRORS=1
+    EXIT_CODE=2
 else
-    # `set -e` is active, so a non-zero exit from a command substitution
-    # aborts the script before GH_RC is ever assigned. Capture with `|| rc=$?`.
-    # Without this the gate was a no-op: it printed nothing and still exited 0.
     GH_RC=0
     GH_OUT=$("$GH_PY" "${EXEC_DIR}/graph-health.py" --null-model 3 2>&1) || GH_RC=$?
-    echo "$GH_OUT" | grep -E '^  \[(OK|WARN|FAIL)\]' | head -n 8
+    # Consume the whole stream and tolerate missing markers. A crash may
+    # contain no report lines, and head can trigger SIGPIPE under pipefail.
+    printf '%s\n' "$GH_OUT" | awk '/^  \[(OK|WARN|FAIL)\]/ {if (++n <= 8) print}'
     if [[ $GH_RC -ne 0 ]]; then
-        echo "   [FAIL] graph-health reported a FAIL-level structural finding:"
-        echo "$GH_OUT" | grep -A2 '\[FAIL\]' | sed 's/^/     /' | head -n 12
+        echo "   [FAIL] graph-health did not complete successfully (exit $GH_RC):"
+        printf '%s\n' "$GH_OUT" | awk 'NR <= 12 {print "     " $0}'
         HAS_ERRORS=1
         EXIT_CODE=2
     else
@@ -462,7 +504,9 @@ fi
 
 # 10. Indexed Graph Integrity (SQLite)
 echo "10. Indexed Graph Integrity..."
-GRAPH_REPORT=$("$PYTHON_BIN" - "$VAULT_ROOT" <<'PYEOF'
+if TMP_GRAPH_ERR=$(mktemp); then
+GRAPH_RC=0
+GRAPH_REPORT=$("$PYTHON_BIN" - "$VAULT_ROOT" 2> "$TMP_GRAPH_ERR" <<'PYEOF'
 import sys, sqlite3
 from pathlib import Path
 
@@ -501,31 +545,50 @@ if not unresolved and not islands:
     print("OK")
 conn.close()
 PYEOF
-)
-if echo "$GRAPH_REPORT" | grep -q 'UNRESOLVED:'; then
+) || GRAPH_RC=$?
+if ! cat -- "$TMP_GRAPH_ERR" >&2; then
+    echo "   [FAIL] Indexed graph stderr replay incomplete"
+    HAS_ERRORS=1
+    EXIT_CODE=2
+fi
+if [[ $GRAPH_RC -ne 0 ]]; then
+    echo "   [FAIL] Indexed graph integrity incomplete (exit $GRAPH_RC):"
+    printf '%s\n' "$GRAPH_REPORT"
+    HAS_ERRORS=1
+    EXIT_CODE=2
+else
+if echo "$GRAPH_REPORT" | awk '/UNRESOLVED:/ {found=1} END {exit !found}'; then
     echo "   [FAIL] $(echo "$GRAPH_REPORT" | grep -o 'UNRESOLVED:[0-9]*' | cut -d: -f2) unresolved graph edge(s):"
     echo "$GRAPH_REPORT" | grep '\[UNRESOLVED GRAPH EDGE\]' | sed 's/^/   /'
     HAS_ERRORS=1
     EXIT_CODE=2
 fi
-if echo "$GRAPH_REPORT" | grep -q 'ISLANDS:'; then
+if echo "$GRAPH_REPORT" | awk '/ISLANDS:/ {found=1} END {exit !found}'; then
     echo "   [FAIL] $(echo "$GRAPH_REPORT" | grep -o 'ISLANDS:[0-9]*' | cut -d: -f2) institutional island(s):"
     echo "$GRAPH_REPORT" | grep '\[INSTITUTIONAL ISLAND\]' | sed 's/^/   /'
     HAS_ERRORS=1
     EXIT_CODE=2
 fi
-if echo "$GRAPH_REPORT" | grep -q 'GRAPH_DB_MISSING'; then
+if echo "$GRAPH_REPORT" | awk '/GRAPH_DB_MISSING/ {found=1} END {exit !found}'; then
     echo "   [WARN] Graph database is missing; run build-fts.sh --rebuild"
     HAS_WARNINGS=1
     if [[ $EXIT_CODE -eq 0 ]]; then EXIT_CODE=1; fi
-elif echo "$GRAPH_REPORT" | grep -q '^OK$'; then
+elif echo "$GRAPH_REPORT" | awk '/^OK$/ {found=1} END {exit !found}'; then
     echo "   [OK] No unresolved graph edges or institutional islands"
+fi
+
+fi
+
+else
+    echo "   [FAIL] Indexed graph integrity incomplete: cannot allocate stderr report"
+    HAS_ERRORS=1
+    EXIT_CODE=2
 fi
 
 cd "$VAULT_ROOT"
 if [[ -n $(git status --porcelain 2>/dev/null) ]]; then
     echo "   [INFO] Uncommitted changes in work tree:"
-    git status --short | head -n 10 | sed 's/^/      /'
+    git status --short | awk 'NR <= 10 {print "      " $0}'
 else
     echo "   [OK] Working tree clean"
 fi

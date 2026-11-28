@@ -15,8 +15,11 @@ import sys
 import os
 import re
 import argparse
+import stat
+import json
 from pathlib import Path
 from typing import Dict, List, Tuple
+from urllib.parse import quote
 
 _script_dir = Path(__file__).resolve().parent
 _repo_root = _script_dir.parent
@@ -37,13 +40,30 @@ def parse_frontmatter_metadata(raw: str, rel_path: str) -> Tuple[str, str, str, 
         fm = fm_match.group(1)
         in_tags = False
 
-        for line in fm.splitlines():
+        for line in fm.split("\n"):
             line_s = line.strip()
             if not line_s or line_s.startswith("#"):
                 continue
 
             if line.startswith("title:"):
-                title = line.split(":", 1)[1].strip().strip("\"'")
+                value = line.split(":", 1)[1].strip()
+                # new-note emits JSON-compatible double-quoted YAML titles.
+                # Decode only a complete JSON string; legacy non-JSON forms
+                # retain the existing quote-stripping fallback.
+                title = value.strip("\"'")
+                if value.startswith('"'):
+                    try:
+                        decoded = json.loads(value)
+                    except ValueError:
+                        pass
+                    else:
+                        if isinstance(decoded, str):
+                            try:
+                                decoded.encode('utf-8')
+                            except UnicodeEncodeError:
+                                pass  # Keep literal legacy text for lone surrogates.
+                            else:
+                                title = decoded
                 in_tags = False
             elif line.startswith("type:"):
                 note_type = line.split(":", 1)[1].strip().strip("\"'").lower()
@@ -97,6 +117,10 @@ def compile_boot_index(vault_path: str) -> str:
             slug = f[:-3]
 
             try:
+                # A catalog source must resolve to an observed regular file.
+                # Do not block on FIFOs or read device streams named *.md.
+                if not stat.S_ISREG(os.stat(abs_path).st_mode):
+                    continue
                 with open(abs_path, "r", encoding="utf-8", errors="ignore") as fp:
                     raw = fp.read()
             except OSError:
@@ -148,8 +172,19 @@ def compile_boot_index(vault_path: str) -> str:
             continue
         lines.append(f"### {section_name} ({len(items)})")
         for slug, title, _rel_path, _truth_state in items:
-            desc = title if title != slug else slug
-            lines.append(f"- [[{slug}]]: {desc}")
+            # Display titles stay one catalog entry for non-LF readers too.
+            # Parsed title identity remains unchanged.
+            desc = re.sub(r"[\x00-\x1f\x7f\x85\u2028\u2029]", " ",
+                          title if title != slug else slug)
+            if any(char in slug for char in "]|#") or re.search(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", slug):
+                # A percent-encoded relative Markdown URL preserves the actual
+                # filename bytes without exposing line breaks in wiki syntax.
+                label = re.sub(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", " ", slug)
+                label = label.replace("\\", "\\\\").replace("[", "\\[").replace("]", "\\]")
+                target = quote(_rel_path.replace(os.sep, "/"), safe="/")
+                lines.append(f"- [{label}]({target}): {desc}")
+            else:
+                lines.append(f"- [[{slug}]]: {desc}")
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"
@@ -176,8 +211,11 @@ def main():
         print("[OK] BOOT_INDEX.md is synchronized with note frontmatter.")
         sys.exit(0)
     else:
-        with open(target_file, "w", encoding="utf-8") as f:
-            f.write(compiled)
+        # Finish encoding before opening the existing catalog for replacement.
+        # This is not an atomic filesystem write, but encoding cannot truncate it.
+        encoded = compiled.encode('utf-8')
+        with open(target_file, "wb") as f:
+            f.write(encoded)
         print(f"[OK] Compiled BOOT_INDEX.md ({len(compiled)} bytes, {compiled.count(chr(10))} lines) at {target_file}")
 
 

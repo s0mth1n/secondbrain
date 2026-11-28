@@ -1,124 +1,150 @@
 #!/usr/bin/env bash
-# execution/backlinks.sh
-# Query incoming links (backlinks) for a given note or slug.
-# Queries SQLite edges table for instant lookup with disk-walk fallback.
-# Usage: backlinks.sh <slug_or_note_path>
-
+# Query incoming links for one exact or uniquely identified note.
 set -euo pipefail
-
 TARGET="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-VAULT_DIR="${SECOND_BRAIN_DIR:-${REPO_ROOT}}"
-DB_PATH="${VAULT_DIR}/.secondbrain/vault.fts5.db"
-
+VAULT_DIR="${SECOND_BRAIN_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 if [[ -z "$TARGET" ]]; then
     echo "Usage: $0 <slug_or_note_path>" >&2
     exit 1
 fi
+python3 - "$VAULT_DIR" "$TARGET" <<'PYEOF'
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
 
-TARGET="${TARGET#\[\[}"
-TARGET="${TARGET%\]\]}"
-TARGET="${TARGET#\"}"
-TARGET="${TARGET%\"}"
-TARGET="${TARGET#\'}"
-TARGET="${TARGET%\'}"
+vault, query = sys.argv[1:3]
+vault = os.path.abspath(vault)
+db = Path(vault) / '.secondbrain/vault.fts5.db'
 
-SLUG=$(basename "$TARGET" .md)
 
-python3 - "$VAULT_DIR" "$DB_PATH" "$SLUG" <<'PYEOF'
-import sys, os, re, sqlite3
+def clean(value):
+    value = value.strip().strip('[]"\'').strip()
+    value = value.split('|', 1)[0].split('#', 1)[0].strip()
+    if not value or '\\' in value:
+        raise ValueError('Unsupported note path: ' + repr(value))
+    # Lexical path normalization preserves identity. It is not a symlink or
+    # concurrent filesystem-containment guarantee.
+    if os.path.isabs(value):
+        absolute = os.path.normpath(value)
+        if os.path.commonpath((vault, absolute)) != vault:
+            raise ValueError('Note path is outside the selected vault: ' + repr(value))
+        value = os.path.relpath(absolute, vault)
+    else:
+        value = os.path.normpath(value)
+    if value == '..' or value.startswith('../') or value == '.':
+        raise ValueError('Note path is outside or does not identify a note: ' + repr(value))
+    return value
 
-vault_dir, db_path, raw_slug = sys.argv[1:4]
-slug = raw_slug.strip('[]"\'').strip()
-if slug.endswith('.md'):
-    slug = slug[:-3]
-slug = os.path.basename(slug)
 
-# Attempt fast lookup via SQLite edges table
-if os.path.isfile(db_path):
+def candidates(value, paths):
+    value = clean(value)
+    if not value:
+        return []
+    for exact in (value, value if value.endswith('.md') else value + '.md'):
+        if exact in paths:
+            return [exact]
+    ext = value if value.endswith('.md') else value + '.md'
+    return sorted(p for p in paths if p.lower() == ext.lower() or p.lower().endswith('/' + ext.lower()))
+
+
+def select(value, paths):
+    matches = candidates(value, paths)
+    if len(matches) > 1:
+        raise ValueError('Ambiguous note ' + repr(clean(value)) + ': ' + ', '.join(matches) + '. Use an exact path.')
+    return matches[0] if matches else clean(value)
+
+
+def graph_result():
+    if not db.is_file():
+        return None
     try:
-        conn = sqlite3.connect(db_path)
-        cur = conn.cursor()
-        node_row = cur.execute(
-            "SELECT path, title FROM nodes WHERE path = ? OR path LIKE ? OR path LIKE ? LIMIT 1",
-            (slug, f"%/{slug}.md", f"%/{slug}")
-        ).fetchone()
-        canonical_target = node_row[0] if node_row else slug
-        target_title = node_row[1] if node_row else slug
-
-        rows = conn.execute(
-            "SELECT source_path, rel, target_path FROM edges WHERE (target_path = ? OR target_path LIKE ?) AND source_path != ?",
-            (canonical_target, f"%/{slug}.md", canonical_target)
-        ).fetchall()
-        conn.close()
-
-        if rows:
-            print(f"# Backlinks for: [[{target_title}]] (via SQLite Graph)\n")
-            # Group and deduplicate edges, preferring semantic predicates over generic wikilink
-            by_src = {}
-            for src, rel, tgt in rows:
-                if src not in by_src:
-                    by_src[src] = {}
-                # If relationship exists, only overwrite if new one is more specific than wikilink
-                if tgt not in by_src[src] or (by_src[src][tgt] == 'wikilink' and rel != 'wikilink'):
-                    by_src[src][tgt] = rel
-
-            total_edges = sum(len(tgts) for tgts in by_src.values())
-            print(f"Found {total_edges} referencing edge(s) across {len(by_src)} note(s):\n")
-            for src in sorted(by_src.keys()):
-                print(f"- **{src}**")
-                for tgt, rel in sorted(by_src[src].items()):
-                    print(f"    Relation: `{rel}` ──► `{tgt}`")
-                print()
-            sys.exit(0)
+        with sqlite3.connect(db.absolute().as_uri() + '?mode=ro', uri=True) as conn:
+            nodes = dict(conn.execute('SELECT path,title FROM nodes'))
+            target = select(query, nodes)
+            rows = conn.execute('SELECT source_path,rel,target_path FROM edges WHERE target_path=? AND source_path!=?', (target,target)).fetchall()
+        return target, nodes.get(target) or Path(target).stem, rows
     except (sqlite3.Error, OSError):
-        pass
+        return None
 
-# Fallback to filesystem scan
-wikilink_pat = re.compile(r'\[\[([^\]\n]*?' + re.escape(slug) + r'[^\]\n]*?)\]\]', re.IGNORECASE)
-target_pat = re.compile(r'target:\s*["\']?([^"\'\n]*?' + re.escape(slug) + r'[^"\'\n]*)["\']?', re.IGNORECASE)
 
-backlinks = []
-IGNORED_DIRS = {'.git', '.venv', '.tmp', 'node_modules', '.secondbrain', '.obsidian'}
-
-for root, dirs, files in os.walk(vault_dir):
-    dirs[:] = [d for d in dirs if d not in IGNORED_DIRS and not d.startswith('.')]
-    for f in files:
-        if not f.endswith(('.md', '.yaml', '.json')):
+def filesystem_result():
+    ignored = {'.git','.venv','.tmp','node_modules','.secondbrain','.obsidian'}
+    files = []
+    for root, dirs, names in os.walk(vault):
+        dirs[:] = [d for d in dirs if d not in ignored and not d.startswith('.')]
+        for name in names:
+            if name.endswith(('.md','.yaml','.json')):
+                path = Path(root) / name
+                files.append((path, os.path.relpath(path,vault)))
+    paths = {rel for _,rel in files if rel.endswith('.md')}
+    target = select(query, paths)
+    found = []
+    for path,rel in sorted(files):
+        if rel == target:
             continue
-        full_path = os.path.join(root, f)
-        rel_path = os.path.relpath(full_path, vault_dir)
-
-        if os.path.basename(f).rsplit('.', 1)[0] == slug:
-            continue
-
         try:
-            with open(full_path, 'r', encoding='utf-8', errors='replace') as fp:
-                content = fp.read()
+            content = path.read_text(encoding='utf-8', errors='replace')
         except OSError:
             continue
-
         matches = []
-        for line_num, line in enumerate(content.splitlines(), start=1):
-            if wikilink_pat.search(line):
-                matches.append((line_num, line.strip()))
-            elif target_pat.search(line):
-                matches.append((line_num, line.strip()))
-
+        for number,line in enumerate(content.splitlines(),1):
+            raw = re.findall(r'\[\[([^\]\n]+)\]\]', line)
+            raw.extend(re.findall(r'target:\s*["\']?([^"\'\n]+)', line))
+            for value in raw:
+                try:
+                    possible = candidates(value, paths)
+                except ValueError:
+                    continue
+                if len(possible)>1:
+                    if target in possible:
+                        raise ValueError('Ambiguous incoming link in ' + rel + ':' + str(number) + '. Use an exact target path.')
+                    continue
+                resolved = possible[0] if possible else clean(value)
+                if resolved == target:
+                    matches.append((number,line.strip()))
+                    break
         if matches:
-            backlinks.append((rel_path, matches))
+            found.append((rel,matches))
+    return target,found
 
-print(f"# Backlinks for: [[{slug}]]\n")
-if not backlinks:
-    print(f"No incoming backlinks found for '{slug}'.")
-    sys.exit(0)
 
-print(f"Found {len(backlinks)} referencing note(s):\n")
-for rel, matches in backlinks:
-    print(f"- **{rel}**")
-    for lnum, line in matches:
-        print(f"    Line {lnum}: `{line}`")
-    print()
-
+try:
+    result = graph_result()
+    if result is not None:
+        target,title,rows = result
+        print(f'# Backlinks for: [[{title}]] (via SQLite Graph)\n')
+        by_src = {}
+        for src,rel,tgt in rows:
+            if src not in by_src:
+                by_src[src] = {}
+            if tgt not in by_src[src] or (by_src[src][tgt]=='wikilink' and rel!='wikilink'):
+                by_src[src][tgt] = rel
+        if not rows:
+            print(f'No incoming backlinks found for {target!r}.')
+        else:
+            count = sum(len(v) for v in by_src.values())
+            print(f'Found {count} referencing edge(s) across {len(by_src)} note(s):\n')
+            for src in sorted(by_src):
+                print(f'- **{src}**')
+                for tgt,rel in sorted(by_src[src].items()):
+                    print(f'    Relation: `{rel}` ──► `{tgt}`')
+                print()
+    else:
+        target,found = filesystem_result()
+        print(f'# Backlinks for: [[{target}]]\n')
+        if not found:
+            print(f'No incoming backlinks found for {target!r}.')
+        else:
+            print(f'Found {len(found)} referencing note(s):\n')
+            for rel,matches in found:
+                print(f'- **{rel}**')
+                for number,line in matches:
+                    print(f'    Line {number}: `{line}`')
+                print()
+except ValueError as exc:
+    print(str(exc),file=sys.stderr)
+    sys.exit(2)
 PYEOF

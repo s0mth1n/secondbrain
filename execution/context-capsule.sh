@@ -16,6 +16,13 @@ PROJECT=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --)
+            shift
+            if [[ $# -gt 0 && -z "$PROJECT" ]]; then
+                PROJECT="$1"
+            fi
+            break
+            ;;
         --no-relay)
             SHOW_RELAY=false
             shift

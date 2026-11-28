@@ -185,6 +185,13 @@ tags:
 
 ---
 
+## Project refresh Git policy
+
+A project map can update in the worktree before automatic Git commit is refused.
+The refresh path does not run hooks, refuses unsupported signing/normalization
+policies, and has explicit ref/index recovery and branch-switch race limits.
+Read [project refresh policy and recovery](docs/refresh-git-policy.md) before use.
+
 ## Contributing & License
 
 Contributions are welcome! Please run `sb validate` before opening a pull request to ensure all wikilinks, schemas, and tests pass.

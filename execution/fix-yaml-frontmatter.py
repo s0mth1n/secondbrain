@@ -50,7 +50,19 @@ Targets are canonicalized to repo-relative paths only if the file exists;
 otherwise the wikilink slug is preserved as-is so nothing is fabricated.
 
 Frontmatter is split and rejoined via execution/frontmatter.py, whose
-byte-exact round-trip guarantee is asserted before every write.
+byte-exact round-trip guarantee is asserted before every write. Untouched body
+bytes are preserved, including mixed newlines. Notes that look like frontmatter
+but use unsupported framing are reported; any such note blocks all writes and
+returns exit 1 (also in dry run and --check). Plain Markdown is left alone.
+Every supported metadata block must pass mapping/unique-string-key/no-alias
+semantic preflight. All repairs are planned before writing any note; an
+unsupported later note refuses the entire batch. This is not a cross-file
+transaction or a concurrent-writer lock. Replacements are staged and fsynced
+before destination changes; each file is replaced separately, so a later
+replace failure can still leave an applied prefix. Ownership and permission
+bits are preserved only for ordinary single-link files owned by the current
+user and primary group; special bits, xattrs/ACLs and uninspectable metadata
+refuse before replacement. Inode identity and timestamps are not preserved.
 
 Usage:
   ./execution/fix-yaml-frontmatter.py            # dry run (default)
@@ -149,7 +161,7 @@ def repair(fm: list[str], vault: Path) -> tuple[list[str], list[str]]:
 
 def is_valid(fm: list[str]) -> bool:
     if yaml is None:
-        return True
+        return False
     try:
         yaml.safe_load("\n".join(fm))
         return True
@@ -169,56 +181,57 @@ def main() -> int:
     if yaml is None:
         raise SystemExit("PyYAML is required: pip install pyyaml")
 
+    from repair_yaml import parse_mapping
+
     broken: list[Path] = []
+    unsupported: list[tuple[Path, str]] = []
+    plans: list[tuple[Path, bytes, bytes, list[str]]] = []
     for note in sorted((vault / "brain").rglob("*.md")):
-        parts = frontmatter.read(note)
-        if parts is None:
-            continue
-        fm, _ = parts
-        if not is_valid(fm):
+        try:
+            original = frontmatter.source_bytes(note)
+            parts = frontmatter.read_for_repair(note, original)
+            if parts is None:
+                continue
+            fm, tail = parts
+            if is_valid(fm):
+                # Syntactically valid scalars, duplicates and aliases must not
+                # silently count as healthy metadata just because YAML loads.
+                parse_mapping("\n".join(fm))
+                continue
             broken.append(note)
+            text = original.decode("utf-8")
+            frontmatter.verify_roundtrip(text)
+            repaired, notes = repair(fm, vault)
+            parse_mapping("\n".join(repaired))
+            new_text = frontmatter.join(repaired, tail)
+            if frontmatter.fence_count(new_text) != frontmatter.fence_count(text):
+                raise ValueError("Repair changes fence count")
+            plans.append((note, original, new_text.encode("utf-8"), notes))
+        except (ValueError, OSError) as exc:
+            unsupported.append((note, str(exc)))
 
     print(f"[{'APPLY' if args.apply else 'CHECK'}] YAML frontmatter repair"
           f" — {len(broken)} note(s) with unparseable YAML")
+    if unsupported:
+        for note, reason in unsupported:
+            print(f"[SKIP] {reason}: {note.relative_to(vault)}", file=sys.stderr)
+        print("Refusing repair: unsupported notes need review; no files written.", file=sys.stderr)
+        return 1
 
-    fixed = 0
-    for note in broken:
-        text = note.read_text(encoding="utf-8")
-        frontmatter.verify_roundtrip(text)
-        fm, tail = frontmatter.split(text)
-        repaired, notes = repair(fm, vault)
-        try:
-            yaml.safe_load("\n".join(repaired))
-        except Exception as exc:
-            # Refuse rather than write something still unparseable.
-            raise SystemExit(
-                f"ABORT: repair of {note} still does not parse: {str(exc).splitlines()[0]}"
-            )
-            raise SystemExit(f"ABORT: repair of {note} produced empty YAML")
-        new_text = frontmatter.join(repaired, tail)
-        if frontmatter.fence_count(new_text) != frontmatter.fence_count(text):
-            raise SystemExit(f"ABORT: fence count changed in {note}")
-        rel = note.relative_to(vault)
-        for n in notes:
-            print(f"  {'FIXED' if args.apply else 'WOULD FIX'} {rel}: {n}")
-        if args.apply:
-            note.write_text(new_text, encoding="utf-8")
-            fixed += 1
-
+    # Plan every repair before the first write. A later unsupported repair
+    # must never leave earlier notes changed. Recheck snapshots before commit;
+    # this is not a lock or an atomic transaction across concurrent writers.
+    from repair_io import apply_plans
+    if args.apply and not apply_plans(plans, vault):
+        return 1
+    if not args.apply:
+        for note, original, replacement, notes in plans:
+            for description in notes:
+                print(f"  WOULD FIX {note.relative_to(vault)}: {description}")
     if not args.apply and broken:
         print(f"\n  Run again with --apply to repair {len(broken)} note(s).")
-
-    # Post-condition: everything must now parse.
     if args.apply:
-        remaining = []
-        for note in sorted((vault / "brain").rglob("*.md")):
-            parts = frontmatter.read(note)
-            if parts and not is_valid(parts[0]):
-                remaining.append(str(note.relative_to(vault)))
-        if remaining:
-            print(f"[FAIL] {len(remaining)} still invalid: {remaining}", file=sys.stderr)
-            return 1
-        print(f"  Wrote {fixed} note(s). All brain/ frontmatter now parses as YAML.")
+        print(f"  Wrote {len(plans)} note(s). All inspected metadata passed semantic preflight.")
 
     if args.check and broken:
         return 1

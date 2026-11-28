@@ -1,0 +1,9 @@
+# Honor staged work that appears during a new-note lock wait
+
+Actual305 synthetic reproduction: new-note observed an empty Git index, then waited for its writer lock. While it waited, the user staged an INDEX.md review change. After release it wrote a new row, replaced the user's staged blob and auto-committed the review with the generated note. Assessment retained, no live vault touched.
+
+306 checks staged state again after taking the writer lock. If either entry-time or post-wait state is nonempty, retain the existing auto-commit-deferred policy. Never clear the entry-time defer decision if staged work is removed while waiting. Note/index generation still completes, but no git add/commit runs in the deferred path.
+
+Two tests cover4cases with observed real-flock waits: late staged INDEX.md or unrelated review.txt preserves full Git index stage entries, original staged INDEX blob and HEAD; empty index still commits cleanly; entry-time staged work removed during wait still defers. Canonical note/index output is retained. Baseline305 fails the late-staging cases, candidate passes. Full289modules1121unittest1118pytest passed,2expectedfailures/xfails and2pytestskips. No candidate failures, fixture faults or timeouts. Git-config exclusion unchanged.
+
+This re-observes Git state at one extra point, not a lock on arbitrary user Git operations. Staging after that check can still race before git add/commit. Git inspection failures keep the preexisting conservative defer behavior, not a new diagnostic. Deferred runs leave generated working-tree changes for the caller to commit; exit0 still means canonical creation, not auto-commit. Destination/containment checkthenuse, lockpath, partial writes/index updates, crashes and external writers remain. No transaction, live vault, rollout, hooks/timers or publication.

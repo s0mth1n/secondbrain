@@ -50,19 +50,23 @@ is_allowed() {
     return 1
 }
 
+# NUL framing preserves Git paths, including Unicode and embedded newlines.
+# A temporary stream keeps Git failures under set -e, unlike process substitution.
+candidates=$(mktemp)
+trap 'rm -f -- "$candidates"' EXIT
 if [[ "${1:-}" == "--all" ]]; then
-    candidates=$(git ls-files '*.md')
+    git ls-files -z -- '*.md' > "$candidates"
 else
-    candidates=$(git diff --cached --name-only --diff-filter=A -- '*.md')
+    git diff --cached --name-only -z --diff-filter=A -- '*.md' > "$candidates"
 fi
 
 violations=()
 checked=0
-while IFS= read -r rel; do
+while IFS= read -r -d '' rel; do
     [[ -z "$rel" ]] && continue
     checked=$((checked + 1))
     is_allowed "$rel" || violations+=("$rel")
-done <<< "$candidates"
+done < "$candidates"
 
 if [[ ${#violations[@]} -eq 0 ]]; then
     echo "[OK] Note placement valid (${checked} new markdown file(s) checked)"

@@ -1,0 +1,11 @@
+# CRLF opening metadata is not absent metadata
+
+An actual note with CRLF opening/closing fences and curated tags was given a new generated metadata block by fix-frontmatter at rc0. The old metadata remained in the body, hidden behind generated title, tags and provenance. Other rewrite helpers in this repository refuse unsupported CRLF metadata rather than normalize or overwrite it. The retained actual before/after assessment demonstrates the defect without injected tools.
+
+Detect an exact first line of three dashes followed by CR and refuse with rc2 and a CRLF-opening-fence diagnostic before changing the affected note. This is refusal, not CRLF metadata support or conversion. Classifier errors remain rc2. A CRLF opening fence is refused even when incomplete, mixed-line-ending or ending at EOF after CR. The first-line bytes remain in a temp file, not NUL-dropping command substitution.
+
+Two new tests check eight CRLF normal/dry cases are byte-preserved, have no stdout summary and leave no temp residue. Ten plain-CRLF/LF/four-dash/prefix controls retain prior edit/skip behavior. The earlier 286 compatibility fixture explicitly expected the old CRLF prepend; its one CRLF case was removed and replaced with these intentional refusal assertions, not silently reclassified as an unchanged path. All 22 focused frontmatter tests pass. Baseline refusal assertions fail; no candidate assertion failures or fixture faults.
+
+Full 274 modules: unittest 1089 (261 + 236 + 340 + 252), 2 skipped, 2 expected failures. Pytest 1086 passed (261 + 235 + 338 + 252), 2 skipped, 2 xfailed. Tests exclude inherited hooks-disabling Git configuration as documented in 283.
+
+Compatibility cost: callers that previously edited or dry-reported these CRLF notes now stop at rc2, and earlier notes may already be edited. One extra first-line grep per note, unbenchmarked. BOM, lone CR elsewhere, NUL/binary classification, malformed or missing closing fences and permissive LF-fence skip behavior remain unchanged. No complete metadata parser or batch transaction; date/title/provenance policy, races, modes, moves already having effects, cleanup failure and forced termination limits remain. No live vault, migration or hooks qualification.

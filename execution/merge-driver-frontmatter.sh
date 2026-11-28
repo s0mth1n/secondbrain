@@ -18,6 +18,32 @@ if [[ -z "$ANCESTOR" || -z "$OURS" || -z "$THEIRS" || -z "$OUTPUT" ]]; then
     exit 1
 fi
 
+# A failed extraction must not be mistaken for an empty merge input.
+# Git supplies regular temporary files; explicit direct callers get the same guard.
+for input in "$ANCESTOR" "$OURS" "$THEIRS"; do
+    if [[ ! -f "$input" || ! -r "$input" ]]; then
+        echo "Error: Merge input is not a readable regular file: $input" >&2
+        exit 2
+    fi
+done
+
+# Classify each input once. A failed read is not a body-only document.
+read_fence() {
+    local first_line
+    first_line=$(head -n 1 -- "$1") || {
+        echo "Error: Merge input first-line read failed: $1" >&2
+        return 2
+    }
+    if [[ "$first_line" == '---' ]]; then
+        printf true
+    else
+        printf false
+    fi
+}
+ANCESTOR_FENCE=$(read_fence "$ANCESTOR") || exit 2
+OURS_FENCE=$(read_fence "$OURS") || exit 2
+THEIRS_FENCE=$(read_fence "$THEIRS") || exit 2
+
 # Log merge attempt for audit
 # `set -u` is active and git does not always export HOME (notably in CI and
 # some sandboxes), which killed the driver on an unbound variable before it
@@ -29,7 +55,7 @@ echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] MERGE: ancestor=$ANCESTOR ours=$OURS thei
 # Helper: extract frontmatter (between --- delimiters)
 extract_frontmatter() {
     local file="$1"
-    if [[ -f "$file" ]] && head -n 1 "$file" | grep -q '^---$'; then
+    if [[ "$2" == true ]]; then
         # Start AFTER the opening fence, and drop the closing one.
         #
         # The original `awk '/^---$/{if(++c==2) exit} c==1'` kept the leading
@@ -47,8 +73,8 @@ extract_frontmatter() {
 # Helper: extract body (everything after frontmatter)
 extract_body() {
     local file="$1"
-    if [[ -f "$file" ]] && head -n 1 "$file" | grep -q '^---$'; then
-        awk '/^---$/{c++} c==2 && !/^---$/' "$file"
+    if [[ "$2" == true ]]; then
+        awk 'NR==1 {next} !body && /^---$/ {body=1; next} body {print}' "$file"
     else
         cat "$file"
     fi
@@ -224,7 +250,10 @@ def merge_dicts(a, o, t, path=''):
     # `tags`, THEIRS was untouched, and the output still had it. A merge must
     # be able to DELETE a key or an intentional removal can never land.
     result = {k: v for k, v in a.items() if k in o and k in t and o[k] == t[k] == v}
-    all_keys = set(a.keys()) | set(o.keys()) | set(t.keys())
+    # Preserve input insertion order rather than hash-randomized set order.
+    # Unchanged ancestor keys seeded above stay first, then this traversal
+    # handles ancestor/ours/theirs-only keys in stable source order.
+    all_keys = dict.fromkeys([*a, *o, *t])
     
     for k in all_keys:
         current_path = f'{path}.{k}' if path else k
@@ -292,20 +321,38 @@ merge_body() {
     local theirs_body="$3"
     local output_body="$4"
 
-    git merge-file -p "$ours_body" "$ancestor_body" "$theirs_body" > "$output_body" 2>/dev/null
+    git merge-file -p "$ours_body" "$ancestor_body" "$theirs_body" > "$output_body"
     return $?
 }
 
 TMP_DIR=$(mktemp -d)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-extract_frontmatter "$ANCESTOR" > "$TMP_DIR/ancestor_fm.yaml" 2>/dev/null || true
-extract_frontmatter "$OURS" > "$TMP_DIR/ours_fm.yaml" 2>/dev/null || true
-extract_frontmatter "$THEIRS" > "$TMP_DIR/theirs_fm.yaml" 2>/dev/null || true
+if ! extract_frontmatter "$ANCESTOR" "$ANCESTOR_FENCE" > "$TMP_DIR/ancestor_fm.yaml"; then
+    echo "Error: Merge input extraction failed (fm): $ANCESTOR" >&2
+    exit 2
+fi
+if ! extract_frontmatter "$OURS" "$OURS_FENCE" > "$TMP_DIR/ours_fm.yaml"; then
+    echo "Error: Merge input extraction failed (fm): $OURS" >&2
+    exit 2
+fi
+if ! extract_frontmatter "$THEIRS" "$THEIRS_FENCE" > "$TMP_DIR/theirs_fm.yaml"; then
+    echo "Error: Merge input extraction failed (fm): $THEIRS" >&2
+    exit 2
+fi
 
-extract_body "$ANCESTOR" > "$TMP_DIR/ancestor_body.md" 2>/dev/null || true
-extract_body "$OURS" > "$TMP_DIR/ours_body.md" 2>/dev/null || true
-extract_body "$THEIRS" > "$TMP_DIR/theirs_body.md" 2>/dev/null || true
+if ! extract_body "$ANCESTOR" "$ANCESTOR_FENCE" > "$TMP_DIR/ancestor_body.md"; then
+    echo "Error: Merge input extraction failed (body): $ANCESTOR" >&2
+    exit 2
+fi
+if ! extract_body "$OURS" "$OURS_FENCE" > "$TMP_DIR/ours_body.md"; then
+    echo "Error: Merge input extraction failed (body): $OURS" >&2
+    exit 2
+fi
+if ! extract_body "$THEIRS" "$THEIRS_FENCE" > "$TMP_DIR/theirs_body.md"; then
+    echo "Error: Merge input extraction failed (body): $THEIRS" >&2
+    exit 2
+fi
 
 FM_STATUS=0
 if ! merge_frontmatter "$TMP_DIR/ancestor_fm.yaml" "$TMP_DIR/ours_fm.yaml" "$TMP_DIR/theirs_fm.yaml" "$TMP_DIR/merged_fm.yaml"; then
@@ -321,8 +368,12 @@ if ! merge_frontmatter "$TMP_DIR/ancestor_fm.yaml" "$TMP_DIR/ours_fm.yaml" "$TMP
 fi
 
 BODY_STATUS=0
-if ! merge_body "$TMP_DIR/ancestor_body.md" "$TMP_DIR/ours_body.md" "$TMP_DIR/theirs_body.md" "$TMP_DIR/merged_body.md"; then
-    BODY_STATUS=1
+merge_body "$TMP_DIR/ancestor_body.md" "$TMP_DIR/ours_body.md" "$TMP_DIR/theirs_body.md" "$TMP_DIR/merged_body.md" || BODY_STATUS=$?
+# git merge-file returns 0 for clean, 1..127 for conflict counts,
+# and a wrapped negative value for errors. Never publish error output.
+if [[ $BODY_STATUS -gt 127 ]]; then
+    echo "Error: Body merge did not complete (status $BODY_STATUS); output left unchanged." >&2
+    exit 2
 fi
 
 # Decide the fence from EITHER side, not OURS alone.
@@ -331,16 +382,20 @@ fi
 # touches only the body, testing OURS alone fell through to the else branch
 # and discarded the merged frontmatter entirely. Verified 2026-09-30: a
 # merged `wiki_key` vanished and the driver still exited 0.
-if head -n 1 "$OURS" 2>/dev/null | grep -q '^---$' \
-   || head -n 1 "$THEIRS" 2>/dev/null | grep -q '^---$' \
-   || head -n 1 "$ANCESTOR" 2>/dev/null | grep -q '^---$'; then
-    echo "---" > "$OUTPUT"
-    cat "$TMP_DIR/merged_fm.yaml" >> "$OUTPUT"
-    echo "---" >> "$OUTPUT"
-    cat "$TMP_DIR/merged_body.md" >> "$OUTPUT"
-else
-    cat "$TMP_DIR/merged_body.md" > "$OUTPUT"
+assemble_output() {
+    if [[ "$OURS_FENCE" == true || "$THEIRS_FENCE" == true || "$ANCESTOR_FENCE" == true ]]; then
+        printf '%s\n' '---' || return $?
+        cat "$TMP_DIR/merged_fm.yaml" || return $?
+        printf '%s\n' '---' || return $?
+    fi
+    cat "$TMP_DIR/merged_body.md"
+}
+if ! assemble_output > "$TMP_DIR/assembled.md"; then
+    echo "Error: Merge output assembly failed; output left unchanged." >&2
+    exit 2
 fi
+# Keep the existing destination write semantics. This final copy is not atomic.
+cat "$TMP_DIR/assembled.md" > "$OUTPUT"
 
 if [[ $FM_STATUS -ne 0 ]] || [[ $BODY_STATUS -ne 0 ]]; then
     echo "MERGE CONFLICT: manual resolution required" >> "$MERGE_LOG"

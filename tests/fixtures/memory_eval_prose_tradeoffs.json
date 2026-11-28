@@ -1,0 +1,94 @@
+{
+  "version": 1,
+  "purpose": "Synthetic lexical-gate tradeoffs with identical evidence labels under both policies. Not representative quality, truth or answer accuracy.",
+  "notes": [
+    {
+      "id": "velarium",
+      "path": "brain/notes/velarium.md",
+      "title": "Velarium storage decision",
+      "body": "The selected database is SQLite.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "quartz",
+      "path": "brain/notes/quartz.md",
+      "title": "Quartz storage decision",
+      "body": "Quartz selected PostgreSQL.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    },
+    {
+      "id": "payment",
+      "path": "brain/notes/payment.md",
+      "title": "Payment preferences",
+      "body": "An unrelated payment uses cash.",
+      "truth_state": "active",
+      "stale_after": "2099-12-31T00:00:00Z"
+    }
+  ],
+  "cases": [
+    {
+      "id": "title-only-useful",
+      "surface": "recall",
+      "query": "Velarium storage decision",
+      "status": "active",
+      "expected_paths": [
+        "brain/notes/velarium.md"
+      ],
+      "forbidden_paths": [],
+      "expect_empty": false,
+      "required_text": [],
+      "expected_excerpts": {
+        "brain/notes/velarium.md": [
+          "SQLite"
+        ]
+      }
+    },
+    {
+      "id": "prose-useful",
+      "surface": "recall",
+      "query": "Quartz storage decision",
+      "status": "active",
+      "expected_paths": [
+        "brain/notes/quartz.md"
+      ],
+      "forbidden_paths": [],
+      "expect_empty": false,
+      "required_text": [],
+      "expected_excerpts": {
+        "brain/notes/quartz.md": [
+          "PostgreSQL"
+        ]
+      }
+    },
+    {
+      "id": "common-term-false-return",
+      "surface": "recall",
+      "query": "UnknownPerson payment preferences",
+      "status": "active",
+      "expected_paths": [],
+      "forbidden_paths": [],
+      "expect_empty": true,
+      "required_text": [],
+      "expected_excerpts": {}
+    },
+    {
+      "id": "explicit-title-search",
+      "surface": "search",
+      "query": "Velarium storage decision",
+      "status": "active",
+      "expected_paths": [
+        "brain/notes/velarium.md"
+      ],
+      "forbidden_paths": [],
+      "expect_empty": false,
+      "required_text": [],
+      "expected_excerpts": {
+        "brain/notes/velarium.md": [
+          "SQLite"
+        ]
+      }
+    }
+  ]
+}

@@ -1326,7 +1326,8 @@ links:
                 )
                 self.assertEqual(
                     conn.execute("SELECT source_path, target_path, rel FROM edges").fetchall(),
-                    [("brain/notes/source.md", "brain/notes/target.md", "references")],
+                    [("brain/notes/source.md", "brain/notes/target.md", "references"),
+                     ("brain/notes/source.md", "brain/notes/target.md", "wikilink")],
                 )
 
     def test_indexer_migration_rolls_back_unresolved_edge_and_temp_table(self):

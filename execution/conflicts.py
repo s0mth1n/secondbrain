@@ -40,6 +40,7 @@ import os
 import re
 import sqlite3
 import sys
+import unicodedata
 from pathlib import Path
 
 _script_dir = Path(__file__).resolve().parent
@@ -58,7 +59,18 @@ def normalize_title(title: str, path: str) -> str:
         stem = stem[:-3]
     stem = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
     base = (title or "").strip().lower() or stem.lower()
-    return re.sub(r"[^a-z0-9]+", " ", base).strip()
+    # Canonical equivalence only, no transliteration or compatibility folding.
+    # Keep combining marks with their word so Indic vowels are not discarded.
+    parts = []
+    in_word = False
+    for char in unicodedata.normalize("NFC", base):
+        if char.isalnum() or (in_word and unicodedata.category(char).startswith("M")):
+            parts.append(char)
+            in_word = True
+        else:
+            parts.append(" ")
+            in_word = False
+    return " ".join("".join(parts).split())
 
 
 def find_supersession_cycles(succ_edges):
@@ -67,24 +79,37 @@ def find_supersession_cycles(succ_edges):
     cycles = []
     WHITE, GRAY, BLACK = 0, 1, 2
     color = {}
-    stack = []
-
-    def dfs(node):
+    path = []
+    positions = {}
+    # Explicit frames avoid Python's recursion limit on long valid histories.
+    # Keep caller iteration order so the same graph chooses the same DFS
+    # forest/backedge witnesses as the original recursive implementation.
+    for node in list(succ_edges):
+        if color.get(node, WHITE) != WHITE:
+            continue
         color[node] = GRAY
-        stack.append(node)
-        for nxt in succ_edges.get(node, ()):
+        positions[node] = len(path)
+        path.append(node)
+        frames = [(node, iter(succ_edges.get(node, ())))]
+        while frames:
+            current, neighbors = frames[-1]
+            try:
+                nxt = next(neighbors)
+            except StopIteration:
+                frames.pop()
+                path.pop()
+                positions.pop(current)
+                color[current] = BLACK
+                continue
             state = color.get(nxt, WHITE)
             if state == GRAY:
-                idx = stack.index(nxt)
-                cycles.append(stack[idx:] + [nxt])
+                cycles.append(path[positions[nxt]:] + [nxt])
             elif state == WHITE:
-                dfs(nxt)
-        stack.pop()
-        color[node] = BLACK
+                color[nxt] = GRAY
+                positions[nxt] = len(path)
+                path.append(nxt)
+                frames.append((nxt, iter(succ_edges.get(nxt, ()))))
 
-    for node in list(succ_edges):
-        if color.get(node, WHITE) == WHITE:
-            dfs(node)
     return cycles
 
 
@@ -93,16 +118,21 @@ def audit(db_path: str):
     errors = []
     warnings = []
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    nodes = {
-        r["path"]: dict(r)
-        for r in conn.execute("SELECT path, title, truth_state FROM nodes")
-    }
-    edges = conn.execute(
-        "SELECT source_path, target_path, rel FROM edges"
-    ).fetchall()
-    conn.close()
+    conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        # Keep nodes and edges in one WAL read snapshot. A concurrent rebuild
+        # must not produce findings from two individually valid generations.
+        conn.execute("BEGIN")
+        conn.row_factory = sqlite3.Row
+        nodes = {
+            r["path"]: dict(r)
+            for r in conn.execute("SELECT path, title, truth_state FROM nodes")
+        }
+        edges = conn.execute(
+            "SELECT source_path, target_path, rel FROM edges ORDER BY source_path, target_path, rel"
+        ).fetchall()
+    finally:
+        conn.close()
 
     def state(path):
         node = nodes.get(path)
@@ -122,7 +152,10 @@ def audit(db_path: str):
             contradictions.append((source_path, target_path))
 
     # 1. Supersession cycles (ERROR)
-    for cycle in find_supersession_cycles(supersedes):
+    # Audit witnesses are reproducible regardless of SQLite insertion order or
+    # Python hash seed. Keep the generic DFS helper's caller-order contract.
+    ordered_supersedes = {p: sorted(targets) for p, targets in sorted(supersedes.items())}
+    for cycle in find_supersession_cycles(ordered_supersedes):
         errors.append("supersession cycle: " + " -> ".join(cycle))
 
     # 2. Dangling supersession (WARN): successor exists, predecessor still live
@@ -137,14 +170,25 @@ def audit(db_path: str):
 
     # 3. Superseded without successor (WARN)
     has_successor = set()
-    for successor, predecessors in supersedes.items():
+    missing_successors = {}
+    for successor, predecessors in sorted(supersedes.items()):
         has_successor.update(predecessors)
+        if successor not in nodes:
+            for predecessor in predecessors:
+                missing_successors.setdefault(predecessor, []).append(successor)
     for path, node in sorted(nodes.items()):
-        if (node["truth_state"] or "").lower() == "superseded" and path not in has_successor:
+        if (node["truth_state"] or "").lower() != "superseded":
+            continue
+        if path not in has_successor:
             warnings.append(
                 f"{path} is marked superseded but no supersedes/superseded_by "
                 f"edge names its successor"
             )
+        else:
+            for successor in missing_successors.get(path, ()):
+                warnings.append(
+                    f"{path} is marked superseded but names missing successor {successor}"
+                )
 
     # 4. Unreconciled contradictions (WARN)
     seen_contra = set()
@@ -166,7 +210,9 @@ def audit(db_path: str):
             continue
         if state(path) not in ACTIVE_STATES:
             continue
-        by_title.setdefault(normalize_title(node["title"], path), []).append(path)
+        norm = normalize_title(node["title"], path)
+        if norm:  # Symbol-only titles are not evidence of a duplicate group.
+            by_title.setdefault(norm, []).append(path)
     for norm, paths in sorted(by_title.items()):
         if len(paths) > 1:
             warnings.append(
@@ -194,7 +240,15 @@ def main():
             print(f"   [WARN] {msg}")
         sys.exit(1)
 
-    errors, warnings = audit(db_path)
+    try:
+        errors, warnings = audit(db_path)
+    except sqlite3.Error as exc:
+        msg = f"conflict audit incomplete: {exc}"
+        if args.json:
+            print(json.dumps({"errors": [msg], "warnings": []}, indent=2))
+        else:
+            print(f"   [ERROR] {msg}")
+        sys.exit(2)
 
     if args.json:
         print(json.dumps({"errors": errors, "warnings": warnings}, indent=2))

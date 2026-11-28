@@ -62,7 +62,27 @@ def is_ignored(rel_path: str, is_dir: bool, patterns: List[str]) -> bool:
     if not is_dir and ext in IGNORED_EXTENSIONS:
         return True
 
+    # Negation is not implemented. Do not introduce directory pruning when a
+    # root list may re-include those paths: retain the pre-directory-rule behavior.
+    directory_rules = not any(pattern.startswith("!") for pattern in patterns)
     for pat in patterns:
+        # Directory-only rules must match the directory before traversal.
+        # Keep this root-list matcher bounded, not a full gitignore engine.
+        if pat.endswith("/"):
+            if not directory_rules:
+                continue
+            rule = pat[:-1]
+            if is_dir:
+                if "/" not in rule:
+                    if fnmatch.fnmatch(base, rule):
+                        return True
+                else:
+                    pieces, patterns = rel_path.split("/"), rule.split("/")
+                    if len(pieces) == len(patterns) and all(
+                        fnmatch.fnmatch(piece, pattern) for piece, pattern in zip(pieces, patterns)
+                    ):
+                        return True
+            continue
         if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(base, pat):
             return True
         if fnmatch.fnmatch(rel_path, pat + "/*"):
@@ -166,8 +186,9 @@ def get_ast_skeleton(filepath: str) -> List[str]:
 
 
 def generate_repomap(repo_path: str, max_lines: int = 300, max_tokens: Optional[int] = None, max_depth: int = 4) -> str:
+    if max_lines < 0 or max_depth < 0 or (max_tokens is not None and max_tokens < 0):
+        raise ValueError("repomap budgets must be nonnegative")
     repo_name = os.path.basename(repo_path)
-    gitignore_patterns = load_gitignore_patterns(repo_path)
 
     output = []
     output.append(f"# Repomap for: {repo_name}")
@@ -176,8 +197,14 @@ def generate_repomap(repo_path: str, max_lines: int = 300, max_tokens: Optional[
 
     lines_emitted = 0
     chars_emitted = 0
-    max_chars = (max_tokens * 4) if max_tokens else None
+    max_chars = (max_tokens * 4) if max_tokens is not None else None
+    # The cap covers entries/symbols, not the fixed Markdown framing. A zero
+    # cap must not turn into unlimited output or read/traverse repository files.
+    if max_lines == 0 or max_chars == 0:
+        output.append("```\n")
+        return "\n".join(output)
 
+    gitignore_patterns = load_gitignore_patterns(repo_path)
     for root, dirs, files in os.walk(repo_path):
         rel_root = os.path.relpath(root, repo_path)
         depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
@@ -244,6 +271,8 @@ def main():
     parser.add_argument("--max-depth", type=int, default=4, help="Maximum directory depth (default: 4)")
 
     args = parser.parse_args()
+    if args.max_lines < 0 or args.max_depth < 0 or (args.max_tokens is not None and args.max_tokens < 0):
+        parser.error("repomap budgets must be nonnegative")
     repo_path = os.path.abspath(args.repo_path)
 
     if not os.path.isdir(repo_path):

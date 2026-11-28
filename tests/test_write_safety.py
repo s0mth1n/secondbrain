@@ -123,10 +123,12 @@ class RevisionTests(TempVaultMixin, unittest.TestCase):
         for name, text in fixtures.items():
             self.write_note('brain/notes/' + name + '.md', text)
         for alias in ('fake-wiki', 'Body title', 'body-wiki', 'Unclosed title',
-                      'unclosed-wiki', 'Long title'):
+                      'unclosed-wiki'):
             with self.subTest(alias=alias):
                 with self.assertRaises(FileNotFoundError):
                     self.store.read_note(str(self.vault), alias)
+        self.assertEqual(self.store.read_note(str(self.vault), 'Long title')['path'],
+                         'brain/notes/long.md')
         self.assertEqual(self.store.read_note(str(self.vault), 'Real title')['path'],
                          'brain/notes/fenced.md')
         self.assertIn('fake-wiki', self.store.read_note(
@@ -143,18 +145,18 @@ class RevisionTests(TempVaultMixin, unittest.TestCase):
         target = self.vault / rel
         replacement = target.with_suffix(".replacement")
         replacement.write_text(LESSON_A + "New decision after read.\n")
-        original_read = Path.read_bytes
+        original_read = self.store._read_regular_note
         snapshots = []
 
-        def read_then_replace(path):
-            data = original_read(path)
-            if path == target and not snapshots:
+        def read_then_replace(vault, path, limit=-1):
+            data = original_read(vault, path, limit)
+            if path == rel and not snapshots:
                 snapshots.append(data)
                 os.replace(replacement, target)
             return data
 
         # No timing sleeps: replace the note immediately after the byte read.
-        with mock.patch.object(Path, "read_bytes", read_then_replace):
+        with mock.patch.object(self.store, "_read_regular_note", read_then_replace):
             note = self.store.read_note(str(self.vault), rel)
         self.assertEqual(note["content"], LESSON_A)
         self.assertEqual(note["revision"],

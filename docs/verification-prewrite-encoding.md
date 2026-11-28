@@ -1,0 +1,11 @@
+# Verification encoding before write
+
+Independent QA331 found that an invalid UTF-8 byte in the verifier argument becomes a surrogate-escaped Python string. Parent 331 opens the note in write mode before encoding the replacement, then fails encoding and leaves a zero-byte note. This loses uncommitted contents even though the command returns 1. The exact invalid-byte invocation was recovered from the original QA probe and reproduced against parent 331 in new synthetic fixtures.
+
+The stamp now validates verifier UTF-8 encodability before opening the note for reading, refusing 2 with a fixed diagnostic when invalid. It also encodes the complete replacement before opening the existing note in write mode. Thus a replacement-encoding failure cannot first truncate the note. Existing note-resolution and Git observation steps precede this refusal. This preserves in-place writes and their regular-file inode, hardlink and mode behavior, rather than introducing atomic replacement and its different link/metadata semantics.
+
+This is not transactional or I/O-failure safety. Open/write/disk failures, concurrent path changes, hardlink/outside-link effects and process interruption can still damage or change data under the old in-place policy. C1/noncharacter YAML validity and whitespace-only verifier identity remain separate known findings. A valid Unicode verifier in a nonrepository still stamps before the existing Git error status 128; invalid-byte refusal instead occurs earlier without a stamp.
+
+Two new tests cover four invalid-byte cases with the sole private body held in an untracked note, tracked unstaged note, staged note with additional distinct unstaged bytes, and nonrepository note. They assert refusal 2, fixed diagnostic, no stdout, exact original bytes and inode, and unchanged HEAD/index/status where applicable. Parent 331 fails all four and empties those notes; candidate passes. A valid Unicode hardlink/mode control preserves the prior in-place effects and nonrepository Git failure contract. No fixture faults or candidate failures.
+
+Full 315-module results: unittest 1,161 tests (2 skipped, 2 expected failures); pytest 1,158 passed, 2 skipped, 2 xfailed. Four partitions with inherited hook Git configuration unset. No live vault, rollout, push or publication. Independent exact-candidate review required before local adoption.

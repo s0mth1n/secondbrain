@@ -340,7 +340,7 @@ class SecondBrainProvider(MemoryProvider):
                 strict = args.get("strict", False)
                 if type(strict) is not bool:
                     return json.dumps({"error": "strict must be a boolean"})
-                cmd = ["bash", str(Path(self._vault) / "execution" / "search-fts.sh"), args["query"],
+                cmd = ["bash", str(Path(self._vault) / "execution" / "search-fts.sh"), "--query", args["query"],
                        "--format", "json", "--limit", str(int(args.get("limit", 5))),
                        "--status", status]
                 if strict:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Search secondbrain using SQLite FTS5 with weighted BM25 scoring, graph multi-hop expansion, and memory plane separation.
 # Default search is curated: generated catalogs, README templates, raw intake, and docs are excluded.
-# Usage: search-fts.sh <query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type decision|lesson|note|idea|reference] [--tag <tag>]
+# Usage: search-fts.sh <query> | --query <literal-query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type decision|lesson|note|idea|reference] [--tag <tag>]
 #        [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay]
 
 set -euo pipefail
@@ -40,10 +40,17 @@ SOURCE_FINGERPRINT=false
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --query)
+            [[ $# -ge 2 ]] || { echo "Error: --query requires one value" >&2; exit 2; }
+            QUERY="$2"; shift 2 ;;
         --source-fingerprint) SOURCE_FINGERPRINT=true; shift ;;
         --strict) STRICT=true; shift ;;
-        --limit)  LIMIT="$2"; shift 2 ;;
-        --hops)   HOPS="$2"; shift 2 ;;
+        --limit)
+            [[ $# -ge 2 ]] || { echo "Error: --limit requires one value" >&2; exit 2; }
+            LIMIT="$2"; shift 2 ;;
+        --hops)
+            [[ $# -ge 2 ]] || { echo "Error: --hops requires one value" >&2; exit 2; }
+            HOPS="$2"; shift 2 ;;
         --format) FORMAT="$2"; shift 2 ;;
         --type)   TYPE_FILTER="$2"; shift 2 ;;
         --tag)    TAG_FILTER="$2"; shift 2 ;;
@@ -59,20 +66,73 @@ while [[ $# -gt 0 ]]; do
         --log-access) NO_LOG=false; shift ;;
         --no-temporal) NO_TEMPORAL=true; shift ;;
         --no-log) NO_LOG=true; shift ;;
-        --help)   echo "Usage: $0 <query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type <type>] [--tag <tag>] [--status active|superseded|deprecated|all] [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay] [--temporal] [--log-access] [--no-temporal] [--no-log] [--strict]"; exit 0 ;;
+        --help)   echo "Usage: $0 <query> | --query <literal-query> [--limit N] [--hops N] [--format text|json|paths] [--plane institutional|procedural|working|all] [--type <type>] [--tag <tag>] [--status active|superseded|deprecated|all] [--include-generated] [--include-readmes] [--include-raw] [--include-docs] [--include-relay] [--temporal] [--log-access] [--no-temporal] [--no-log] [--strict]"; exit 0 ;;
         *)        QUERY="${QUERY:+$QUERY }$1"; shift ;;
     esac
 done
+
+# Validate before readiness inspection or an automatic derived-index rebuild.
+# Keep Python integer spellings accepted by the existing query path.
+python3 - "$LIMIT" <<'PYLIMIT'
+import sys
+try:
+    value = int(sys.argv[1])
+    if value < 0 or value > 9223372036854775807:
+        raise ValueError
+except ValueError:
+    print("Error: --limit must be a nonnegative SQLite-sized integer", file=sys.stderr)
+    raise SystemExit(2)
+PYLIMIT
+
+# Match the existing query path: empty means zero, any Python integer is valid.
+# Validate before readiness can create or rebuild a derived index.
+python3 - "$HOPS" <<'PYHOPS'
+import sys
+try:
+    int(sys.argv[1]) if sys.argv[1] else 0
+except ValueError:
+    print("Error: --hops must be an integer", file=sys.stderr)
+    raise SystemExit(2)
+PYHOPS
 
 case "$STATUS_FILTER" in
     ""|active|superseded|deprecated|all) ;;
     *) echo "Error: status must be active, superseded, deprecated or all" >&2; exit 2 ;;
 esac
 [[ -z "$QUERY" ]] && { echo "Error: no query provided" >&2; exit 1; }
-[[ ! -f "$FTS_DB" ]] && {
-    echo "Index not found at $FTS_DB. Building now..." >&2
+# A failed first rebuild can leave a valid SQLite file with no derived tables.
+# File existence alone is not readiness. Read-only inspection must not create
+# a missing DB or turn corruption/permissions into an excuse to replace it.
+needs_build=false
+if [[ ! -e "$FTS_DB" ]]; then
+    needs_build=true
+elif python3 - "$FTS_DB" <<'PYEOF'
+import sqlite3
+import sys
+from pathlib import Path
+try:
+    with sqlite3.connect(Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {'vault', 'nodes', 'edges'} <= tables:
+            raise SystemExit(10)
+except sqlite3.Error as exc:
+    print(f"Search index readiness check failed: {exc}", file=sys.stderr)
+    raise SystemExit(3)
+PYEOF
+then
+    :
+else
+    status=$?
+    if [[ "$status" == 10 ]]; then
+        needs_build=true
+    else
+        exit "$status"
+    fi
+fi
+if [[ "$needs_build" == true ]]; then
+    echo "Index missing or uninitialized at $FTS_DB. Building now..." >&2
     "${SCRIPT_DIR}/build-fts.sh" --rebuild "$VAULT_DIR" >&2
-}
+fi
 
 python3 - "$FTS_DB" "$QUERY" "$LIMIT" "$FORMAT" "$TYPE_FILTER" "$TAG_FILTER" "$STATUS_FILTER" "$PLANE_FILTER" "$HOPS" "$INCLUDE_GENERATED" "$INCLUDE_READMES" "$INCLUDE_RAW" "$INCLUDE_DOCS" "$INCLUDE_RELAY" "$NO_TEMPORAL" "$NO_LOG" "$STRICT" "$SOURCE_FINGERPRINT" <<'PYEOF'
 import sys, sqlite3, json, datetime, time, re, hashlib
@@ -149,6 +209,11 @@ for term in query.split():
 
 fts_query = ' '.join(clean_terms) if clean_terms else f'"{query}"'
 
+# Preserve tag substring matching while treating the operand as literal data.
+def literal_like(value):
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 where_clauses = ["vault MATCH ?"]
 params = [fts_query]
 
@@ -160,8 +225,8 @@ if type_filter:
     params.append(f"%brain/{type_dir}/%")
 
 if tag_filter:
-    where_clauses.append("tags LIKE ?")
-    params.append(f"%{tag_filter}%")
+    where_clauses.append("tags LIKE ? ESCAPE '\\'")
+    params.append(f"%{literal_like(tag_filter)}%")
 
 if status_filter:
     if status_filter == 'active':
@@ -180,7 +245,7 @@ if plane_filter and plane_filter != 'all':
 if not include_generated:
     where_clauses.append("path NOT IN ('INDEX.md', 'BOOT_INDEX.md')")
 if not include_readmes:
-    where_clauses.append("lower(substr(path, -9)) != 'readme.md'")
+    where_clauses.append("NOT (lower(path) = 'readme.md' OR lower(path) LIKE '%/readme.md')")
 if not include_raw:
     where_clauses.append("path NOT LIKE 'raw/%'")
 if not include_docs:
@@ -207,7 +272,8 @@ sql = f"""
             WHEN plane = 'procedural' THEN 1
             ELSE 2
         END) ASC,
-        score ASC
+        score ASC,
+        path ASC
     LIMIT ?
 """
 
@@ -234,6 +300,15 @@ if not strict and len(rows) < limit and len(clean_terms) > 1:
         where_clauses_or.append(f"path NOT IN ({placeholders})")
         params_or.extend(strict_paths)
 
+    # Relevance eligibility must precede the bounded shortlist, or weak
+    # high-priority-plane rows can crowd out qualifying relaxed candidates.
+    # Use the same strict-score floor retained by the final merge below.
+    if strict_paths:
+        strongest_strict = max((abs(float(r["score"])) for r in rows), default=0.0)
+        relevance_floor = max(1e-3, strongest_strict * 0.05)
+        where_clauses_or.append("abs(bm25(vault, 0.0, 10.0, 5.0, 0.0, 0.0, 0.0, 1.0)) >= ?")
+        params_or.append(relevance_floor)
+
     sql_or = f"""
         SELECT
             path,
@@ -246,14 +321,27 @@ if not strict and len(rows) < limit and len(clean_terms) > 1:
             '' AS excerpt
         FROM vault
         WHERE {' AND '.join(where_clauses_or)}
-        ORDER BY score ASC
+        ORDER BY
+            (CASE
+                WHEN truth_state IN ('superseded', 'deprecated') AND '{status_filter}' != 'all' THEN 100
+                WHEN plane = 'institutional' THEN 0
+                WHEN plane = 'procedural' THEN 1
+                ELSE 2
+            END) ASC,
+            score ASC,
+            path ASC
         LIMIT ?
     """
     try:
-        or_rows = conn.execute(sql_or, (*params_or, limit * 3)).fetchall()
+        # The public limit fits SQLite int64, but its relaxed shortlist
+        # multiplier may not. Saturate the derived bound, never wrap/negate.
+        or_rows = conn.execute(sql_or, (*params_or, min(limit * 3, 9223372036854775807))).fetchall()
         rows.extend(or_rows)
-    except sqlite3.OperationalError:
-        pass
+    except sqlite3.OperationalError as exc:
+        # A failed tier is not an empty match set. Do not publish partial
+        # strict-only results as though the complete search succeeded.
+        print(f"Relaxed search failed: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 # A strict query can be empty while its OR relaxation has useful candidates.
 if not strict and not rows and len(clean_terms) > 1:
@@ -353,10 +441,9 @@ if hops > 0 and result_rows:
                 }
 
         if candidates:
-            nb_paths = list(candidates.keys())[:max(6, limit)]
-            nb_placeholders = ",".join("?" for _ in nb_paths)
-            graph_where = ["path IN ({})".format(nb_placeholders)]
-            graph_params = list(nb_paths)
+            nb_paths = list(candidates.keys())
+            graph_where = []
+            graph_params = []
             if strict:
                 # Explicit all-term selection applies to graph neighbors too.
                 graph_where.append("vault MATCH ?")
@@ -368,8 +455,8 @@ if hops > 0 and result_rows:
                 graph_where.append("path LIKE ?")
                 graph_params.append(f"%brain/{type_dir}/%")
             if tag_filter:
-                graph_where.append("tags LIKE ?")
-                graph_params.append(f"%{tag_filter}%")
+                graph_where.append("tags LIKE ? ESCAPE '\\'")
+                graph_params.append(f"%{literal_like(tag_filter)}%")
             if status_filter == "active":
                 graph_where.append("COALESCE(truth_state, '') IN ('active', 'current', '')")
             elif status_filter in ("superseded", "deprecated"):
@@ -381,7 +468,7 @@ if hops > 0 and result_rows:
             if not include_generated:
                 graph_where.append("path NOT IN ('INDEX.md', 'BOOT_INDEX.md')")
             if not include_readmes:
-                graph_where.append("lower(substr(path, -9)) != 'readme.md'")
+                graph_where.append("NOT (lower(path) = 'readme.md' OR lower(path) LIKE '%/readme.md')")
             if not include_raw:
                 graph_where.append("path NOT LIKE 'raw/%'")
             if not include_docs:
@@ -389,12 +476,19 @@ if hops > 0 and result_rows:
             if not include_relay:
                 graph_where.append("path NOT LIKE 'relay/%'")
 
-            node_rows = conn.execute(f"""
-                SELECT path, title, tags, truth_state, stale_after, plane,
-                       '' AS excerpt
-                FROM vault
-                WHERE {' AND '.join(graph_where)}
-            """, graph_params).fetchall()
+            # Filter every candidate before the existing graph result cap.
+            # Bind bounded chunks instead of exhausting SQLite variable limits.
+            node_rows = []
+            for offset in range(0, len(nb_paths), 400):
+                chunk = nb_paths[offset:offset + 400]
+                chunk_where = ["path IN ({})".format(','.join('?' for _ in chunk))] + graph_where
+                chunk_params = chunk + graph_params
+                node_rows.extend(conn.execute(f"""
+                    SELECT path, title, tags, truth_state, stale_after, plane,
+                           '' AS excerpt
+                    FROM vault
+                    WHERE {' AND '.join(chunk_where)}
+                """, chunk_params).fetchall())
 
             graph_hits = []
             for node in node_rows:

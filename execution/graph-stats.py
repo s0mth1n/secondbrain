@@ -27,14 +27,18 @@ def main():
 
     conn = sqlite3.connect(FTS_DB)
 
-    # Total nodes & planes
-    nodes = conn.execute("SELECT path, title, type, plane FROM nodes").fetchall()
+    try:
+        # Fetch both projections from one committed SQLite generation.
+        conn.execute("BEGIN")
+        nodes = conn.execute("SELECT path, title, type, plane FROM nodes").fetchall()
+        edges = conn.execute("SELECT source_path, target_path, rel FROM edges").fetchall()
+    finally:
+        conn.close()
+
     total_nodes = len(nodes)
     plane_counts = Counter(r[3] for r in nodes)
     type_counts = Counter(r[2] for r in nodes)
 
-    # Edges
-    edges = conn.execute("SELECT source_path, target_path, rel FROM edges").fetchall()
     total_edges = len(edges)
     rel_counts = Counter(r[2] for r in edges)
     all_node_paths = {r[0] for r in nodes}
@@ -50,8 +54,12 @@ def main():
     out_degree = Counter(r[0] for r in edges)
     in_degree = Counter(r[1] for r in edges)
 
-    # Density for directed graph: E / (V * (V - 1))
-    density = (total_edges / (total_nodes * (total_nodes - 1))) if total_nodes > 1 else 0.0
+    # Directed simple-graph projection: typed parallel edges, self-links and
+    # unresolved endpoints are still reported, but cannot inflate density.
+    density_pairs = {(s, t) for s, t, _ in edges
+                     if s != t and s in all_node_paths and t in all_node_paths}
+    density_edge_count = len(density_pairs)
+    density = (density_edge_count / (total_nodes * (total_nodes - 1))) if total_nodes > 1 else 0.0
 
     # Top authorities (in-degree)
     top_authorities = [
@@ -91,6 +99,7 @@ def main():
         "total_nodes": total_nodes,
         "total_edges": total_edges,
         "density": round(density, 4),
+        "density_edge_count": density_edge_count,
         "islands": len(islands_in_db),
         "unresolved_edges": unresolved_edges,
         "institutional_islands": institutional_islands,
@@ -113,7 +122,7 @@ def main():
     print("=========================================================")
     print(f"Total Nodes:     {total_nodes}")
     print(f"Total Edges:     {total_edges} (Typed: {total_edges - rel_counts.get('wikilink', 0)}, Inline: {rel_counts.get('wikilink', 0)})")
-    print(f"Graph Density:   {density:.4f}")
+    print(f"Graph Density:   {density:.4f} ({density_edge_count} resolved unique non-self directed pairs)")
     print(f"Graph Islands:   {len(islands_in_db)}")
     print(f"  Institutional: {len(institutional_islands)}")
     print(f"  Procedural:    {len(procedural_islands)}")

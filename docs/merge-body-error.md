@@ -1,0 +1,11 @@
+# Body merge command errors are not conflict results
+
+With actual NUL-bearing binary bodies, git merge-file returns 255 and reports that it cannot merge binary files. The 278 driver suppressed that stderr, converted every nonzero status to an ordinary conflict, overwrote an existing output with empty bytes, and returned 1. This is a real tool error reproduced on synthetic binary inputs, not a simulated disk failure.
+
+The body merge now retains the actual command status and stderr. Statuses above 127 return explicit incomplete rc2 before output assembly, preserving the existing result or leaving it absent. Git documents clean rc0, positive conflict counts capped at 127, and negative values on error, exposed by the shell as wrapped statuses. Source: https://git-scm.com/docs/git-merge-file . This distinction deliberately does not treat all nonzero statuses as errors: a real merge with two separate conflicts returns 2 from Git but must still publish conflict markers and return 1 from this driver.
+
+Focused tests cover actual binary refusal and injected command statuses 128/255 (with partial invalid stdout), each with existing/absent output, input byte preservation and temporary cleanup. Clean text output remains exact. Actual two-conflict control confirms both marker blocks and both sides survive with driver rc1. Existing ordinary one-conflict and body/frontmatter controls run in the full suites. Original binary error evidence and failing baseline tests are retained.
+
+Limits: statuses 1..127 remain interpreted as conflict counts under the documented tool contract; arbitrary wrappers violating that contract are not detected. Shell redirection failures, output assembly, output aliasing, unwritable destinations, atomicity, signals during final write, log/mktemp failure, malformed frontmatter and races remain separate. Audit/temp side effects can precede refusal. No live merge, user Git installation, hooks, root or cross-Git-version guarantee.
+
+Full 264 modules in four partitions: unittest 1068 (281 + 357 + 223 + 207), 2 skipped, 2 expected failures. Pytest 1065 passed (279 + 356 + 223 + 207), 2 skipped, 2 xfailed. Focused three tests pass. No candidate assertion failures or fixture faults.

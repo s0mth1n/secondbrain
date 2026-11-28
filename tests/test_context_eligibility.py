@@ -226,6 +226,10 @@ class StartupEligibilityTests(unittest.TestCase):
             self.assertEqual([n['file'] for n in active], ['brain/decisions/live.md'])
 
     def test_actual_session_start_context_applies_policy(self):
+        # Startup selects at most three active items. Keep this eligibility
+        # control below that quota so it does not assume tied SQLite row order.
+        for name in ('current', 'missing', 'quoted-live', 'empty-state'):
+            (self.vault / ('brain/decisions/' + name + '.md')).unlink()
         self.build()
         cfg = {**self.h.DEFAULTS, 'user_context_chars': 0, 'context_max_tokens': 5000}
         result = self.h.build_start_context(str(self.vault), '/synthetic/aster', cfg, agent='generic')

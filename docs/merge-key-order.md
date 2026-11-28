@@ -1,0 +1,9 @@
+# Stable frontmatter key traversal during merges
+
+The same ordered ancestor/ours/theirs inputs produced four different successful output byte sequences under Python hash seeds 1, 2, 3 and 4. The values were the same, but added top-level and nested mapping keys moved because traversal used a set union. Independent 274 QA first reported this inherited issue; the separate assessment and baseline failure reproduce it.
+
+The traversal now uses an insertion-ordered union of ancestor, ours and theirs keys. Existing unchanged ancestor keys seeded into the result remain first. Other keys are visited in ancestor order, then new ours keys, then new theirs keys. Recursive mappings use the same rule. This stabilizes order for fixed ordered inputs without sorting heterogeneous keys or changing key selection, values, list combination or conflict decisions. It does not promise commutativity when branches are swapped or preservation of original YAML formatting.
+
+Focused controls run the actual driver under four hash seeds: top-level and nested added keys have one exact output/order; list deduplication remains ours-then-theirs with identical values; scalar conflicts remain rc1 with both versions. Body separators from 274 remain intact. Baseline produces four variants for the key-order case and passes the other controls. No candidate assertion failures or fixture faults in these controls.
+
+Full 261 modules in four partitions: unittest 1061 (219 + 394 + 241 + 207), 2 skipped, 2 expected failures. Pytest 1058 passed (217 + 393 + 241 + 207), 2 skipped, 2 xfailed. Focused three tests pass. No new Git integration, live vault, installation, hooks, concurrency, malformed YAML, cross-Python-version, mixed-key-type, comment/format preservation or general YAML merge-policy qualification. The conservative title+body conflict from 274 remains unchanged. Conflict markers can still include temporary paths.

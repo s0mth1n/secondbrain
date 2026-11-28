@@ -1,0 +1,5 @@
+# Triage closing-marker boundary
+
+A malformed frontmatter closing line such as ---- or ---not-a-delimiter previously matched the first three dashes, so a note with a nonempty verified field could produce an all-verified claim. The list scanner now requires a complete closing marker line. It retains standalone --- followed by newline or end of input, optional horizontal whitespace, and a comment separated by horizontal whitespace. It does not treat adjacent # as a separated comment.
+
+Malformed markers without a later valid close use the existing incomplete-scan count, warning and exit 2; classified unverified notes remain in the queue. This does not validate YAML or make the queue exhaustive. The 4000-character prefix, source checks, newline decoding, verified-field heuristics and path/race limits are unchanged. If another valid delimiter appears later in the prefix, that can still be the close: no nested YAML parser was added. Stamp delimiter handling is not changed by this list-only patch.

@@ -1,0 +1,11 @@
+# Literal new-note titles in YAML and index rows
+
+Synthetic baseline new-note --title with quotes returned0, auto-committed invalid YAML and gave no index-refresh warning. Backslashes could make YAML invalid or silently decode into escapes. The title also entered a Python regular-expression replacement string when registering INDEX.md, causing bad-escape warnings or altered row text for backreferences/escapes. Actual assessment retained, no live vault touched.
+
+Escape backslashes then double quotes for the YAML title scalar only. Keep heading/index label text literal. Replace the three INDEX.md re.sub replacement strings with a function concatenating the matched header and literal row, so title text is not interpreted as replacement syntax. No change to project inference or links policy.
+
+Two tests cover34 synthetic title/type cases: quote/backslash/combined/trailing-backslash and replacement backreference text across note/lesson/decision/reference/idea, plus ordinary/apostrophe/Unicode/default controls. Parse YAML and compare exact title identity, original heading, empty verified default, applicable index label, no registration/index-refresh warning, changed Git HEAD, clean status and duplicate refusal without mutation. Actual execution helpers perform index refresh, not stubs. Baseline assertions fail; candidate passes. Full283modules:1108 unittest,1105 pytest passed,2 expected failures/xfails and2 pytest skips. Inherited Git-config exclusion unchanged. No candidate test failures or fixture faults. A shell backslash literal was corrected before the first candidate test run; no failing run hidden.
+
+Scope is quotes/backslashes and literal regex replacement only. Newline/control characters, title Markdown/table delimiters, tags/project scalar encoding, generated date validity/provenance, fallback title normalization and slug echo handling remain. INDEX.md's existing header matching/missing-header/substring-membership and nontransactional update behavior are unchanged. Per-note indexing, commit/concurrency, path and partial-effect limitations remain. No native OS portability, live vault, hooks/timers, publication or rollout qualification.
+
+QA297 correction retained: original report contains an unresolved assertion-count placeholder; its authoritative original probe log has14PASS/0FAIL.

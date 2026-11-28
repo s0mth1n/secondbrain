@@ -94,7 +94,9 @@ TOOLS = [
         "description": "Save a new memory (decision, lesson, note, reference or "
                        "idea). Refuses when a note with the same title exists, "
                        "unless force is true; returns similar existing notes "
-                       "worth checking first.",
+                       "worth checking first. write_outcome separates canonical written, "
+                       "revision-log and retrieval-operation status. Degraded side effects "
+                       "do not mean the note was lost; do not repeat capture.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -118,7 +120,9 @@ TOOLS = [
         "description": "Update an existing note. Requires expected_revision "
                        "from memory_read; fails with the current revision when "
                        "another writer changed the note first. Pass exactly one "
-                       "of content (full replace) or append (dated subsection).",
+                       "of content (full replace) or append (dated subsection). "
+                       "write_outcome reports side effects separately from canonical written. "
+                       "Do not repeat an append because history/retrieval is degraded.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -204,7 +208,7 @@ def call_tool(name, arguments):
             return _tool_text({"error": str(exc)}, True)
 
     if name == "memory_search":
-        cmd = ["bash", str(_script_dir / "search-fts.sh"), args["query"],
+        cmd = ["bash", str(_script_dir / "search-fts.sh"), "--query", args["query"],
                "--format", "json", "--limit", str(int(args.get("limit", 5)))]
         status = args.get("status", "all")
         if status not in ("active", "superseded", "deprecated", "all"):
@@ -260,9 +264,10 @@ def call_tool(name, arguments):
             return _tool_text({"error": str(exc)}, True)
 
     if name == "memory_context":
-        cmd = [sys.executable, str(_script_dir / "context.py"), args["project"],
-               "--agent", args.get("agent") or actor,
-               "--max-tokens", str(int(args.get("max_tokens", 2500)))]
+        cmd = [sys.executable, str(_script_dir / "context.py"),
+               "--agent=" + (args.get("agent") or actor),
+               "--max-tokens", str(int(args.get("max_tokens", 2500))),
+               "--", args["project"]]
         proc = _run(cmd)
         if proc.returncode != 0:
             return _tool_text(f"context failed: {proc.stderr.strip()}", True)

@@ -691,7 +691,7 @@ class CleanVaultDryRunTests(unittest.TestCase):
         (root / "execution").mkdir()
         (root / "context" / "projects").mkdir(parents=True)
         (root / "brain" / "lessons").mkdir(parents=True)
-        for name in ("clean-vault.sh", "indexer.py", "frontmatter.py"):
+        for name in ("clean-vault.sh", "clean-vault-body.sh", "vault-locked.py", "indexer.py", "frontmatter.py"):
             src = self.VAULT / "execution" / name
             if src.is_file():
                 (root / "execution" / name).write_text(
@@ -755,7 +755,7 @@ class GraphGateTests(unittest.TestCase):
     VAULT = Path(__file__).resolve().parent.parent
     CI = VAULT / "execution" / "ci-validate.sh"
 
-    def _run_with_graph_health(self, replacement_body):
+    def _run_with_graph_health(self, replacement_body, graph_runtime=None):
         """Copy the vault scripts to a temp dir, swap graph-health.py, run ci-validate."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -777,7 +777,7 @@ class GraphGateTests(unittest.TestCase):
                      # The temp vault has no .venv, so point the networkx
                      # probe at the real interpreter; otherwise check 9b
                      # reports "networkx unavailable" and skips the gate.
-                     "SB_GRAPH_HEALTH_PY": sys.executable},
+                     "SB_GRAPH_HEALTH_PY": graph_runtime or sys.executable},
             )
             return result
 
@@ -795,6 +795,43 @@ class GraphGateTests(unittest.TestCase):
             f"stdout:\n{result.stdout[-2000:]}\nstderr:\n{result.stderr[-1000:]}",
         )
         self.assertIn("graph-health", (result.stdout + result.stderr).lower())
+
+    def test_graph_gate_blocks_missing_runtime_without_fallback(self):
+        result = self._run_with_graph_health(
+            "print('  [OK] must not run')\n", '/nonexistent/sb-python')
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('graph structure NOT checked', result.stdout)
+        self.assertIn('=== Summary ===', result.stdout)
+        self.assertNotIn('must not run', result.stdout)
+
+    def test_graph_gate_blocks_missing_networkx_without_fallback(self):
+        # A fresh no-site-packages environment gives a real ImportError even
+        # when the host interpreter has networkx. No host installs removed.
+        import venv
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = Path(tmp) / 'isolated'
+            venv.EnvBuilder(with_pip=False).create(runtime)
+            result = self._run_with_graph_health(
+                "print('  [OK] must not run')\n", str(runtime / 'bin/python'))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('graph structure NOT checked', result.stdout)
+        self.assertIn('=== Summary ===', result.stdout)
+        self.assertNotIn('must not run', result.stdout)
+
+    def test_graph_gate_crash_without_markers_still_reaches_error_summary(self):
+        result = self._run_with_graph_health(
+            "raise RuntimeError('simulated audit crash')\n")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn('graph-health did not complete successfully', result.stdout)
+        self.assertIn('simulated audit crash', result.stdout)
+        self.assertIn('=== Summary ===', result.stdout)
+
+    def test_graph_gate_long_output_does_not_abort_pipeline(self):
+        result = self._run_with_graph_health(
+            "for i in range(3000): print('  [OK] simulated clean output', i)\n")
+        self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count('simulated clean output'), 8)
+        self.assertIn('=== Summary ===', result.stdout)
 
     def test_graph_gate_passes_when_no_fail_finding(self):
         result = self._run_with_graph_health(

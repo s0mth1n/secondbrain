@@ -27,6 +27,63 @@ class MemoryEvaluationTests(unittest.TestCase):
         cls.report = cls.eval.evaluate()
         cls.results = {r['id']: r for r in cls.report['results']}
 
+    def test_policy_selection_preserves_original_labels_and_default_report(self):
+        off = self.report
+        explicit_off = self.eval.evaluate(recall_require_prose_match=False)
+        on = self.eval.evaluate(recall_require_prose_match=True)
+        self.assertEqual(off, explicit_off)
+        self.assertFalse(off['recall_require_prose_match'])
+        self.assertTrue(on['recall_require_prose_match'])
+        self.assertEqual((off['passed'], on['passed']), (16, 18))
+        for field in ('fixture_sha256', 'cases', 'excerpt_label_count', 'positive_cases',
+                      'no_evidence_cases', 'top_k'):
+            self.assertEqual(off[field], on[field])
+        self.assertEqual(on['evidence_recall_at_3'], 1.0)
+        self.assertEqual(on['no_evidence_false_return_cases'], 0)
+        for value in ('true', 1, None, {}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.eval.evaluate(recall_require_prose_match=value)
+
+    def test_tradeoff_fixture_does_not_relabel_evidence_to_make_optin_pass(self):
+        fixture = EXEC.parent / 'tests/fixtures/memory_eval_prose_tradeoffs.json'
+        off = self.eval.evaluate(fixture)
+        on = self.eval.evaluate(fixture, recall_require_prose_match=True)
+        self.assertEqual((off['passed'], on['passed']), (3, 2))
+        self.assertEqual(off['evidence_recall_at_3'], 1.0)
+        self.assertAlmostEqual(on['evidence_recall_at_3'], 2 / 3)
+        rows = {row['id']: row for row in on['results']}
+        self.assertEqual(rows['title-only-useful']['missing_evidence'], ['brain/notes/velarium.md'])
+        self.assertEqual(rows['title-only-useful']['missing_excerpt_evidence'],
+                         [{'path': 'brain/notes/velarium.md', 'text': 'SQLite'}])
+        self.assertTrue(rows['prose-useful']['passed'])
+        self.assertTrue(rows['explicit-title-search']['passed'])
+        self.assertFalse(rows['common-term-false-return']['passed'])
+        self.assertEqual(off['no_evidence_false_return_cases'], 1)
+        self.assertEqual(on['no_evidence_false_return_cases'], 1)
+
+    def test_policy_cli_labels_text_json_and_failure_exit_without_config_write(self):
+        fixture = EXEC.parent / 'tests/fixtures/memory_eval_prose_tradeoffs.json'
+        original = fixture.read_bytes()
+        for enabled in (False, True):
+            for as_json in (False, True):
+                cmd = [sys.executable, str(EXEC / 'evaluate-memory.py'), '--fixture', str(fixture)]
+                if enabled:
+                    cmd.append('--recall-require-prose-match')
+                if as_json:
+                    cmd.append('--json')
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      env={**os.environ, 'SECOND_BRAIN_RECALL': '0'})
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                if as_json:
+                    result = json.loads(proc.stdout)
+                    self.assertIs(result['recall_require_prose_match'], enabled)
+                    self.assertEqual(result['passed'], 2 if enabled else 3)
+                else:
+                    self.assertIn('Automatic recall prose gate: ' + ('on' if enabled else 'off'),
+                                  proc.stdout)
+                    self.assertIn('not answer accuracy', proc.stdout)
+        self.assertEqual(fixture.read_bytes(), original)
+
     def test_required_evidence_and_status_policies(self):
         # Two weak generic-preference matches remain documented open cases.
         open_cases = {'unknown-unique-entity', 'exclude-raw-intake'}

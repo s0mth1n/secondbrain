@@ -67,7 +67,9 @@ def summarize_relevance(results):
     }
 
 
-def evaluate(fixture_path=DEFAULT_FIXTURE):
+def evaluate(fixture_path=DEFAULT_FIXTURE, *, recall_require_prose_match=False):
+    if type(recall_require_prose_match) is not bool:
+        raise ValueError('recall_require_prose_match must be bool')
     data = json.loads(Path(fixture_path).read_text(encoding='utf-8'))
     spec = importlib.util.spec_from_file_location('sb_eval_harness', EXEC / 'harness.py')
     harness = importlib.util.module_from_spec(spec)
@@ -93,6 +95,7 @@ def evaluate(fixture_path=DEFAULT_FIXTURE):
         # Force fixture policy defaults, independently of caller kill-switch env vars.
         cfg = dict(harness.DEFAULTS)
         cfg['recall_limit'] = 3
+        cfg['recall_require_prose_match'] = recall_require_prose_match
         for c in data['cases']:
             if c['surface'] == 'recall':
                 context = harness.recall(str(vault), c['query'], cfg)
@@ -100,7 +103,7 @@ def evaluate(fixture_path=DEFAULT_FIXTURE):
                 snippets = {m.group(1): m.group(2) or '' for m in re.finditer(
                     r'^.*\[([^\]\n]+\.md)\] \([^)\n]*\)(?:: (.*))?$', context, re.MULTILINE)}
             else:
-                cmd = ['bash', str(EXEC / 'search-fts.sh'), c['query'], '--format', 'json',
+                cmd = ['bash', str(EXEC / 'search-fts.sh'), '--query', c['query'], '--format', 'json',
                        '--limit', '3', '--status', c['status'] or 'all']
                 proc = subprocess.run(cmd, text=True, capture_output=True, env=env, timeout=15)
                 if proc.returncode:
@@ -128,7 +131,8 @@ def evaluate(fixture_path=DEFAULT_FIXTURE):
                             'passed': not (missing or forbidden or warnings or excerpt['missing_excerpt_evidence'])
                             and empty_ok, **excerpt})
     positives = [r['evidence_recall_at_3'] for r in results if r['evidence_recall_at_3'] is not None]
-    return {'fixture_version': data['version'],
+    return {'recall_require_prose_match': recall_require_prose_match,
+            'fixture_version': data['version'],
             'fixture_sha256': hashlib.sha256(Path(fixture_path).read_bytes()).hexdigest(),
             'scope': data['purpose'], 'top_k': 3,
             'cases': len(results), 'passed': sum(r['passed'] for r in results),
@@ -141,13 +145,17 @@ def evaluate(fixture_path=DEFAULT_FIXTURE):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--fixture', type=Path, default=DEFAULT_FIXTURE)
+    ap.add_argument('--recall-require-prose-match', action='store_true',
+                    help='Evaluate opt-in automatic recall gate; explicit search is unchanged')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
-    result = evaluate(args.fixture)
+    result = evaluate(args.fixture, recall_require_prose_match=args.recall_require_prose_match)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
         print('Synthetic retrieval policy only, not answer accuracy or benchmark parity.')
+        print('Automatic recall prose gate: ' +
+              ('on' if result['recall_require_prose_match'] else 'off'))
         recall = result['evidence_recall_at_3']
         recall_text = f'{recall:.3f}' if recall is not None else 'n/a'
         print(f"{result['passed']}/{result['cases']} cases; evidence recall@3="

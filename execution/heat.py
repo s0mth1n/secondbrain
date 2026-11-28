@@ -24,6 +24,7 @@ USAGE
 
 import argparse
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -40,49 +41,67 @@ def report(db_path: str, days: int, limit: int):
     if days < 1 or limit < 1:
         raise ValueError("days and limit must be positive")
     conn = sqlite3.connect(Path(db_path).resolve().as_uri() + "?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    has_log = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='access_log'").fetchone()
-    if not has_log:
+    try:
+        # Totals, HOT and COLD rows describe one committed index/log snapshot.
+        conn.execute("BEGIN")
+        conn.row_factory = sqlite3.Row
+        has_log = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='access_log'").fetchone()
+        if not has_log:
+            return 0, [], []
+
+        total_searches = conn.execute(
+            "SELECT COUNT(DISTINCT ts) FROM access_log WHERE ts >= ?", (since,)
+        ).fetchone()[0]
+
+        hot = conn.execute(
+            """
+            SELECT l.path, COUNT(*) AS hits, MAX(l.ts) AS last_seen, n.title, n.truth_state
+            FROM access_log l JOIN nodes n ON n.path = l.path
+            WHERE l.ts >= ? AND n.plane = 'institutional'
+            GROUP BY l.path
+            ORDER BY hits DESC, last_seen DESC
+            LIMIT ?
+            """,
+            (since, limit),
+        ).fetchall()
+
+        cold = conn.execute(
+            """
+            SELECT n.path, n.title, n.mtime
+            FROM nodes n
+            WHERE n.plane = 'institutional'
+              AND lower(n.path) != 'readme.md'
+              AND lower(n.path) NOT LIKE '%/readme.md'
+              AND COALESCE(n.truth_state, '') IN ('active', 'current', '')
+              AND n.path NOT IN (
+                  SELECT DISTINCT path FROM access_log WHERE ts >= ? AND path IS NOT NULL
+              )
+            ORDER BY n.mtime ASC, n.path ASC
+            LIMIT ?
+            """,
+            (since, limit),
+        ).fetchall()
+
+        return total_searches, [dict(r) for r in hot], [dict(r) for r in cold]
+    finally:
         conn.close()
-        return 0, [], []
-
-    total_searches = conn.execute(
-        "SELECT COUNT(DISTINCT ts) FROM access_log WHERE ts >= ?", (since,)
-    ).fetchone()[0]
-
-    hot = conn.execute(
-        """
-        SELECT l.path, COUNT(*) AS hits, MAX(l.ts) AS last_seen, n.title, n.truth_state
-        FROM access_log l JOIN nodes n ON n.path = l.path
-        WHERE l.ts >= ? AND n.plane = 'institutional'
-        GROUP BY l.path
-        ORDER BY hits DESC, last_seen DESC
-        LIMIT ?
-        """,
-        (since, limit),
-    ).fetchall()
-
-    cold = conn.execute(
-        """
-        SELECT n.path, n.title, n.mtime
-        FROM nodes n
-        WHERE n.plane = 'institutional'
-          AND n.path NOT LIKE '%/README.md'
-          AND COALESCE(n.truth_state, 'active') != 'superseded'
-          AND n.path NOT IN (SELECT DISTINCT path FROM access_log WHERE ts >= ?)
-        ORDER BY n.mtime ASC
-        LIMIT ?
-        """,
-        (since, limit),
-    ).fetchall()
-
-    conn.close()
-    return total_searches, [dict(r) for r in hot], [dict(r) for r in cold]
 
 
 def fmt_age(ts: float) -> str:
-    days = max(0, int((time.time() - ts) / 86400))
+    if not isinstance(ts, (int, float)):
+        return "age unknown"
+    try:
+        if not math.isfinite(ts):
+            return "age unknown"
+        days = max(0, int((time.time() - ts) / 86400))
+    except (OverflowError, ValueError):
+        return "age unknown"
     return f"{days}d ago"
+
+
+def json_timestamp(value):
+    """Unknown SQLite timestamp types become null only at the JSON boundary."""
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
 def main():
@@ -107,9 +126,9 @@ def main():
         print(json.dumps({
             "window_days": args.days,
             "searches_in_window": total,
-            "hot": hot,
-            "cold": cold,
-        }, indent=2))
+            "hot": [dict(row, last_seen=json_timestamp(row['last_seen'])) for row in hot],
+            "cold": [dict(row, mtime=json_timestamp(row['mtime'])) for row in cold],
+        }, indent=2, allow_nan=False))
         return
 
     print(f"Access heat (last {args.days} day(s), {total} search(es) logged)")

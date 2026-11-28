@@ -52,6 +52,19 @@ if [[ "${1:-}" == "--verify" ]]; then
     exit 1
 fi
 
+# Validate before creating or pruning artifacts. Keep arithmetic away from raw
+# environment text; zero/negative retention can erase every completed backup.
+if [[ ! "$KEEP" =~ ^[0-9]+$ ]]; then
+    echo "[FAIL] KEEP must be a positive decimal integer (at most 18 significant digits)." >&2
+    exit 2
+fi
+keep_decimal=${KEEP#"${KEEP%%[!0]*}"}
+if [[ -z "$keep_decimal" || ${#keep_decimal} -gt 18 ]]; then
+    echo "[FAIL] KEEP must be a positive decimal integer (at most 18 significant digits)." >&2
+    exit 2
+fi
+KEEP=$((10#$keep_decimal))
+
 mkdir -p "$BACKUP_DIR"
 STAMP=$(date +%Y%m%d-%H%M%S)-$$
 BUNDLE="$BACKUP_DIR/secondbrain-$STAMP.bundle"
@@ -87,22 +100,62 @@ fi
 mv "$STAGED_TARBALL" "$TARBALL"
 echo "[OK] Tarball: $TARBALL ($(du -h "$TARBALL" | cut -f1))"
 
-# 3. Optional off-box copy.
+# 3. Optional off-box copy. Failure leaves completed local artifacts and prior
+# snapshots in place, but must not claim the configured backup is complete.
 if [[ -n "${SECOND_BRAIN_BACKUP_REMOTE:-}" ]]; then
     remote="$SECOND_BRAIN_BACKUP_REMOTE"
+    copy_artifacts=("$TARBALL")
+    if [[ -f "$BUNDLE" ]]; then
+        copy_artifacts=("$BUNDLE" "$TARBALL")
+    fi
     case "$remote" in
-        /*) mkdir -p "$remote" && cp "$BUNDLE" "$TARBALL" "$remote/" && echo "[OK] Copied off-box to $remote" ;;
-        *)  if command -v scp >/dev/null 2>&1; then
-                scp -q "$BUNDLE" "$TARBALL" "$remote" && echo "[OK] Copied off-box to $remote"
-            else
-                echo "[WARN] scp unavailable; could not copy to $remote" >&2
-            fi ;;
+        /*)
+            if ! mkdir -p "$remote" || ! cp "${copy_artifacts[@]}" "$remote/"; then
+                echo "[FAIL] Off-box copy failed; local artifacts retained, rotation skipped." >&2
+                exit 2
+            fi
+            ;;
+        *)
+            if ! command -v scp >/dev/null 2>&1; then
+                echo "[FAIL] scp unavailable; local artifacts retained, rotation skipped." >&2
+                exit 2
+            fi
+            if ! scp -q "${copy_artifacts[@]}" "$remote"; then
+                echo "[FAIL] Off-box copy failed; local artifacts retained, rotation skipped." >&2
+                exit 2
+            fi
+            ;;
     esac
+    echo "[OK] Copied off-box to $remote"
 fi
 
-# 4. Rotate.
+# 4. Collect both rotation lists before deleting either kind. An empty glob
+# is ordinary; a failed listing/filter is incomplete, never an empty success.
+shopt -s nullglob
+# The retained ls/mapfile protocol is line-delimited. Refuse ambiguous paths
+# before either kind can be pruned, rather than passing fragments to rm.
+for artifact in "$BACKUP_DIR"/secondbrain-*.bundle "$BACKUP_DIR"/secondbrain-*.tar.gz; do
+    if [[ -d "$artifact" ]]; then
+        echo "[FAIL] Rotation artifact is a directory; completed and prior artifacts retained." >&2
+        exit 2
+    fi
+    if [[ "$artifact" == *$'\n'* ]]; then
+        echo "[FAIL] Rotation path contains newline; completed and prior artifacts retained." >&2
+        exit 2
+    fi
+done
 for kind in bundle tar.gz; do
-    mapfile -t old < <(ls -1t "$BACKUP_DIR"/secondbrain-*."$kind" 2>/dev/null | tail -n +$((KEEP + 1)))
+    candidates=("$BACKUP_DIR"/secondbrain-*."$kind")
+    : > "$STAGING/rotate-$kind"
+    if [[ ${#candidates[@]} -gt 0 ]]; then
+        if ! ls -1td -- "${candidates[@]}" | tail -n +$((KEEP + 1)) > "$STAGING/rotate-$kind"; then
+            echo "[FAIL] Rotation discovery incomplete; completed and prior artifacts retained." >&2
+            exit 2
+        fi
+    fi
+done
+for kind in bundle tar.gz; do
+    mapfile -t old < "$STAGING/rotate-$kind"
     if [[ ${#old[@]} -gt 0 ]]; then
         rm -f "${old[@]}"
         echo "[INFO] Pruned ${#old[@]} old $kind snapshot(s) (keep $KEEP)"

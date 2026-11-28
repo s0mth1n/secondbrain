@@ -31,52 +31,50 @@ def is_hub_node(path: str) -> bool:
     return base in HUB_FILENAMES or path.startswith(("relay/", "areas/"))
 
 
-def get_node_metadata(conn, slug_or_path: str):
-    cur = conn.cursor()
-    clean = slug_or_path.strip().strip('[]"\'').strip()
+class AmbiguousNodeError(ValueError):
+    """A user shorthand identifies more than one indexed node."""
+
+
+def get_node_metadata(conn, slug_or_path: str, *, exact_only=False):
+    # Indexed endpoints are identities, not search terms. In particular an
+    # unresolved legacy endpoint must not borrow another node's metadata.
+    clean = slug_or_path if exact_only else slug_or_path.strip().strip('[]\"\'').strip()
+    columns = "SELECT path, title, type, truth_state, stale_after FROM nodes"
+    rows = conn.execute(columns + " WHERE path = ?", (clean,)).fetchall()
+    if not rows and not exact_only:
+        with_ext = clean if clean.endswith('.md') else clean + '.md'
+        rows = conn.execute(columns + " WHERE path = ?", (with_ext,)).fetchall()
+        # Match the entire literal path tail, never only its basename.
+        if not rows:
+            rows = conn.execute(
+                columns + " WHERE lower(path) = lower(?) OR lower(substr(path, -length(?))) = lower(?) ORDER BY path",
+                (with_ext, '/' + with_ext, '/' + with_ext)).fetchall()
+            if not rows and '/' not in clean and '\\' not in clean:
+                stem = clean[:-3] if clean.endswith('.md') else clean
+                if stem:
+                    # Preserve unique title-substring convenience, literally:
+                    # '%' and '_' are ordinary text, not SQL LIKE patterns.
+                    rows = conn.execute(columns + " WHERE instr(lower(title), lower(?)) > 0 ORDER BY path", (stem,)).fetchall()
+    if len(rows) > 1:
+        raise AmbiguousNodeError("Ambiguous note " + repr(clean) + ": " + ", ".join(row[0] for row in rows) + ". Use an exact path.")
+    if rows:
+        row = rows[0]
+        return {"path": row[0], "title": row[1], "type": row[2],
+                "truth_state": row[3] or "unknown", "stale_after": row[4]}
     stem = os.path.basename(clean)[:-3] if clean.endswith('.md') else os.path.basename(clean)
-    stem = stem.strip('[]"\'').strip()
-
-    row = cur.execute(
-        """SELECT path, title, type, truth_state, stale_after
-           FROM nodes
-           WHERE path = ? OR path LIKE ? OR path LIKE ? OR title LIKE ?
-           ORDER BY (CASE WHEN path = ? THEN 0 WHEN path LIKE ? THEN 1 ELSE 2 END) ASC
-           LIMIT 1""",
-        (clean, f"%/{clean}.md", f"%/{stem}.md", f"%{stem}%", clean, f"%/{clean}.md")
-    ).fetchone()
-
-    if row:
-        return {
-            "path": row[0],
-            "title": row[1],
-            "type": row[2],
-            "truth_state": row[3] or "active",
-            "stale_after": row[4]
-        }
-    return {
-        "path": clean,
-        "title": stem,
-        "type": "unknown",
-        "truth_state": "unknown",
-        "stale_after": ""
-    }
+    return {"path": clean, "title": stem, "type": "unknown",
+            "truth_state": "unknown", "stale_after": ""}
 
 
 def find_edges(conn, canonical_path: str):
-    cur = conn.cursor()
-    stem = os.path.basename(canonical_path)[:-3] if canonical_path.endswith('.md') else os.path.basename(canonical_path)
-
-    outbound = cur.execute(
-        "SELECT source_path, rel, target_path FROM edges WHERE source_path = ? OR source_path LIKE ?",
-        (canonical_path, f"%/{stem}.md")
-    ).fetchall()
-
-    inbound = cur.execute(
-        "SELECT source_path, rel, target_path FROM edges WHERE target_path = ? OR target_path LIKE ?",
-        (canonical_path, f"%/{stem}.md")
-    ).fetchall()
-
+    # Sources/targets in the index are literal endpoint identities. Legacy
+    # unresolved endpoints can still be traced by their exact stored spelling.
+    outbound = conn.execute(
+        "SELECT source_path, rel, target_path FROM edges WHERE source_path = ?",
+        (canonical_path,)).fetchall()
+    inbound = conn.execute(
+        "SELECT source_path, rel, target_path FROM edges WHERE target_path = ?",
+        (canonical_path,)).fetchall()
     return outbound, inbound
 
 
@@ -102,7 +100,7 @@ def trace_graph(conn, start_slug: str, max_depth: int = 2):
             if key not in seen_edge_keys:
                 seen_edge_keys.add(key)
                 edges.append({"source": src, "rel": rel, "target": tgt})
-            tgt_meta = get_node_metadata(conn, tgt)
+            tgt_meta = get_node_metadata(conn, tgt, exact_only=True)
             nodes[tgt_meta["path"]] = tgt_meta
             if tgt_meta["path"] not in visited:
                 visited.add(tgt_meta["path"])
@@ -114,7 +112,7 @@ def trace_graph(conn, start_slug: str, max_depth: int = 2):
             if key not in seen_edge_keys:
                 seen_edge_keys.add(key)
                 edges.append({"source": src, "rel": rel, "target": tgt})
-            src_meta = get_node_metadata(conn, src)
+            src_meta = get_node_metadata(conn, src, exact_only=True)
             nodes[src_meta["path"]] = src_meta
             if src_meta["path"] not in visited:
                 visited.add(src_meta["path"])
@@ -181,19 +179,35 @@ def format_tree(nodes, edges, root_path: str):
 def format_mermaid(nodes, edges, root_path: str):
     lines = ["```mermaid", "flowchart TD"]
 
-    def sanitize_id(p):
-        return re.sub(r"[^a-zA-Z0-9_]", "_", os.path.basename(p).rsplit(".", 1)[0])
+    # Opaque IDs are distinct by full endpoint identity, including paths whose
+    # basenames or punctuation-normalized spellings coincide. Sorting makes
+    # output IDs independent of traversal/dictionary order for the same graph.
+    paths = set(nodes)
+    for edge in edges:
+        paths.update((edge["source"], edge["target"]))
+    node_ids = {path: f"n{idx}" for idx, path in enumerate(sorted(paths))}
 
-    for p, meta in nodes.items():
-        nid = sanitize_id(p)
-        title = meta.get("title", nid).replace('"', "'")
+    def label(value):
+        # Mermaid numeric entities keep quotes/brackets/HTML and graph syntax
+        # as text inside quoted labels. Normalize controls to spaces so a note
+        # title cannot introduce a statement or fenced Markdown boundary.
+        text = str(value)
+        return "".join(
+            ch if ch.isalnum() or ch in " _.-/" else
+            " " if ord(ch) < 32 or ord(ch) == 127 else f"#{ord(ch)};"
+            for ch in text)
+
+    for p in sorted(paths):
+        meta = nodes.get(p, {})
+        nid = node_ids[p]
+        title = label(meta.get("title", p))
         lines.append(f'    {nid}["{title}"]')
 
     seen_mermaid_edges = set()
     for e in edges:
-        src_id = sanitize_id(e["source"])
-        tgt_id = sanitize_id(e["target"])
-        rel = e["rel"]
+        src_id = node_ids[e["source"]]
+        tgt_id = node_ids[e["target"]]
+        rel = label(e["rel"])
         mkey = (src_id, tgt_id, rel)
         if mkey not in seen_mermaid_edges:
             seen_mermaid_edges.add(mkey)
@@ -204,8 +218,9 @@ def format_mermaid(nodes, edges, root_path: str):
     lines.append("    classDef superseded fill:#e65100,stroke:#bf360c,color:#fff;")
     lines.append("    classDef stale fill:#c62828,stroke:#b71c1c,color:#fff;")
 
-    for p, meta in nodes.items():
-        nid = sanitize_id(p)
+    for p in sorted(nodes):
+        meta = nodes[p]
+        nid = node_ids[p]
         state = meta.get("truth_state", "active").lower()
         if state in ["active", "superseded", "stale"]:
             lines.append(f"    class {nid} {state};")
@@ -229,8 +244,16 @@ def main():
         sys.exit(1)
 
     conn = sqlite3.connect(DB_PATH)
-    nodes, edges, root_path = trace_graph(conn, args.slug, args.depth)
-    conn.close()
+    try:
+        # One CLI trace must not combine root metadata and relationships from
+        # different committed index generations. Direct API callers own theirs.
+        conn.execute("BEGIN")
+        nodes, edges, root_path = trace_graph(conn, args.slug, args.depth)
+    except AmbiguousNodeError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+    finally:
+        conn.close()
 
     if args.json:
         print(json.dumps({"root": root_path, "nodes": nodes, "edges": edges}, indent=2))
@@ -241,4 +264,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

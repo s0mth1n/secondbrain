@@ -11,6 +11,7 @@ Enforces strict token limits to prevent LLM context-window bloat and hallucinati
 """
 
 import os
+import hashlib
 import glob
 import json
 import re
@@ -94,11 +95,19 @@ def baton_is_usable(baton: str, project_name: str, max_age_hours: int = 48) -> b
 
 
 def get_project_capsule(project_name: str) -> str:
-    capsule_sh = os.path.join(VAULT_DIR, "execution", "context-capsule.sh")
+    capsule_sh = str(_script_dir / "context-capsule.sh")
     if os.path.isfile(capsule_sh):
-        res = subprocess.run([capsule_sh, project_name, "--no-relay"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        if res.returncode == 0:
-            return res.stdout.strip()
+        try:
+            res = subprocess.run([capsule_sh, "--no-relay", "--", project_name],
+                                 env={**os.environ, "SECOND_BRAIN_DIR": str(VAULT_DIR)},
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            # Treat only launch/system failure like an unavailable helper.
+            # Never execute through another interpreter to bypass permissions.
+            pass
+        else:
+            if res.returncode == 0:
+                return res.stdout.strip()
     # Fallback to direct file read
     target_md = os.path.join(PROJECTS_DIR, f"{project_name}.md")
     if os.path.isfile(target_md):
@@ -107,9 +116,9 @@ def get_project_capsule(project_name: str) -> str:
     return ""
 
 
-# Startup validates at most the index's existing 12 discovered candidates.
-# A selected note is read once, up to 1 MiB. This is not index repair or a
-# promise to discover newly eligible notes absent from that candidate set.
+# Indexed startup validates discovered candidates until both quotas settle
+# or candidates exhaust. Each selected source is read once, up to 1 MiB.
+# This is not index repair or discovery of newly eligible unindexed notes.
 STARTUP_NOTE_MAX_BYTES = 1024 * 1024
 
 
@@ -119,8 +128,15 @@ def _read_startup_note(rel_path):
             or any(p in (".", "..") or p.startswith(".") for p in parts)
             or not rel_path.endswith(".md")):
         raise OSError("invalid startup note path")
-    dfd = os.open(VAULT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    # The configured vault may itself be a symlink. Resolve only this
+    # explicit root, then keep descendant components on NOFOLLOW opens.
+    root = os.path.realpath(VAULT_DIR)
+    expected = os.stat(root, follow_symlinks=False)
+    dfd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        opened = os.fstat(dfd)
+        if (opened.st_dev, opened.st_ino) != (expected.st_dev, expected.st_ino):
+            raise OSError("startup vault root changed before open")
         for part in parts[:-1]:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
                             dir_fd=dfd)
@@ -139,6 +155,150 @@ def _read_startup_note(rel_path):
         os.close(dfd)
 
 
+def _tag_tokens(value, split_commas=True, reject_unmatched_closing=False):
+    """Split common flow/scalar syntax without splitting quoted commas/comments.
+
+    Returns None for malformed quotes or unsupported nested YAML, rather than
+    interpreting fragments as tags. This is not a general YAML loader.
+    """
+    parts = []
+    token = []
+    quote = None
+    nesting = []
+    i = 0
+    while i < len(value):
+        char = value[i]
+        if quote:
+            token.append(char)
+            if quote == '"' and char == '\\':
+                i += 1
+                if i >= len(value):
+                    return None
+                token.append(value[i])
+            elif char == quote:
+                if quote == "'" and i + 1 < len(value) and value[i + 1] == "'":
+                    i += 1
+                    token.append(value[i])
+                else:
+                    quote = None
+        elif char in ("'", '"') and (not ''.join(token).strip() or
+                (nesting and ''.join(token).rstrip()[-1:] in ('[', '{', ',', ':'))):
+            quote = char
+            token.append(char)
+        elif char == '#' and (i == 0 or value[i - 1].isspace()):
+            break
+        elif char in '[{':
+            nesting.append(char)
+            token.append(char)
+        elif char in ']}' and nesting:
+            if (nesting[-1], char) not in (('[', ']'), ('{', '}')):
+                return None
+            nesting.pop()
+            token.append(char)
+        elif char in ']}' and reject_unmatched_closing:
+            return None
+        elif char == ',' and split_commas and not nesting:
+            parts.append(''.join(token).strip())
+            token = []
+        else:
+            token.append(char)
+        i += 1
+    if quote or nesting:
+        return None
+    parts.append(''.join(token).strip())
+    return parts
+
+
+def _tag_scalar(value):
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith('"'):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, str) else None
+        except ValueError:
+            return None
+    if value.startswith("'"):
+        if not re.fullmatch(r"'(?:[^']|'')*'", value):
+            return None
+        return value[1:-1].replace("''", "'")
+    if value.startswith(('&', '*', '!', '|', '>', '[', '{', ']', '}')) or ': ' in value:
+        return None
+    return value
+
+
+def _startup_tags(frontmatter):
+    """Bounded top-level field grammar, not general YAML semantics."""
+    tags = []
+    in_tags = False
+    for line in frontmatter.split("\n"):
+        if line.startswith('tags:'):
+            raw = line.split(':', 1)[1].strip()
+            if raw.startswith('['):
+                # Find the closing bracket outside quotes by tokenizing the
+                # whole value. Trailing comment is removed by the scanner.
+                whole = _tag_tokens(raw, split_commas=False, reject_unmatched_closing=True)
+                value = whole[0] if whole and len(whole) == 1 else ""
+                tokens = _tag_tokens(value[1:-1]) if value.endswith(']') else None
+                if tokens is not None:
+                    values = [_tag_scalar(item) for item in tokens if item]
+                    tags.extend(item for item in values if item is not None)
+                in_tags = False
+            else:
+                tokens = _tag_tokens(raw, split_commas=False)
+                value = _tag_scalar(tokens[0]) if tokens and len(tokens) == 1 else None
+                if value is not None:
+                    tags.append(value)
+                in_tags = not raw or raw.startswith('#')
+            continue
+        if not in_tags or not line.strip() or line.lstrip().startswith('#'):
+            continue
+        if re.match(r'^\s*-\s+', line):
+            tokens = _tag_tokens(re.sub(r'^\s*-\s+', '', line).strip(), split_commas=False)
+            value = _tag_scalar(tokens[0]) if tokens and len(tokens) == 1 else None
+            if value is not None:
+                tags.append(value)
+        else:
+            in_tags = False
+    return tags
+
+
+def _startup_last_scalar(frontmatter, field, default=""):
+    value = default
+    for line in frontmatter.split("\n"):
+        if line.startswith(field + ":"):
+            value = line.split(":", 1)[1].strip().strip("\"'")
+    return value
+
+
+def _startup_truth_state(value):
+    """Recognize outside comments on known simple states, retaining legacy fallback."""
+    match = re.fullmatch(
+        r"[ \t]*(?:(active|current|superseded|deprecated)|"
+        r"([\"'])(active|current|superseded|deprecated)\2)[ \t]+#[^\n]*", value, re.IGNORECASE | re.ASCII)
+    if match:
+        return (match.group(1) or match.group(3)).lower()
+    return value.strip().strip("\"'").lower()
+
+
+def _startup_last_truth_state(frontmatter):
+    value = "active"
+    for line in frontmatter.split("\n"):
+        if line.startswith("truth_state:"):
+            value = _startup_truth_state(line.split(":", 1)[1])
+    return value
+
+
+def _startup_title(frontmatter, default):
+    """Last complete physical-LF title scalar, without YAML interpretation."""
+    title = default
+    for line in frontmatter.split("\n"):
+        if line.startswith("title:"):
+            title = line.split(":", 1)[1].strip().strip("\"'")
+    return title
+
+
 def _changed_startup_note(content, rel_path, project_names):
     """Re-evaluate changed source metadata, never infer validity from time."""
     fm_match = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", content, re.DOTALL)
@@ -147,12 +307,8 @@ def _changed_startup_note(content, rel_path, project_names):
         # reinterpret its unparsed truth-state text as body/default active.
         return None
     fm = fm_match.group(1) if fm_match else ""
-    def scalar(field, default=""):
-        m = re.search(rf"^{field}:[ \t]*(.*)$", fm, re.MULTILINE)
-        return m.group(1).strip().strip("\"'") if m else default
-    title = scalar("title", Path(rel_path).stem)
-    tags_m = re.search(r"^tags:[ \t]*(.*(?:\n[ \t]+[^\n]*)*)", fm, re.MULTILINE)
-    fields = (rel_path, title, scalar("scope"), tags_m.group(1) if tags_m else "")
+    title = _startup_title(fm, Path(rel_path).stem)
+    fields = (rel_path, title, _fallback_startup_scope(fm, ignore_case=False), *_startup_tags(fm))
     if not any(p in value.lower().replace("_", "-")
                for p in project_names for value in fields):
         return None
@@ -160,9 +316,68 @@ def _changed_startup_note(content, rel_path, project_names):
     lines = [line.strip() for line in body.splitlines()
              if line.strip() and not line.startswith("#")]
     return {"file": rel_path, "title": title,
-            "truth_state": scalar("truth_state", "active").lower(),
-            "stale_after": scalar("stale_after"),
+            "truth_state": _startup_last_truth_state(fm),
+            "stale_after": _startup_last_scalar(fm, "stale_after"),
             "excerpt": " ".join(lines[:3])[:250]}
+
+
+def _indexed_startup_scope(content):
+    """Discover simple scope from existing indexed text, not body examples."""
+    match = re.match(r'\A---[ \t]*\r?\n(.*?)\r?\n---[ \t]*(?:\r?\n|$)', content or '', re.DOTALL)
+    if not match:
+        return ''
+    return _fallback_startup_scope(match.group(1), ignore_case=False).lower().replace('_', '-')
+
+
+def _fallback_startup_scope(frontmatter, *, ignore_case=True):
+    """Legacy inline scope, plus an isolated indented scalar continuation."""
+    lines = frontmatter.split("\n")
+    for position, line in enumerate(lines):
+        match = re.match(r"^scope:[ \t]*(.*)$", line, re.IGNORECASE if ignore_case else 0)
+        if not match:
+            continue
+        value = match.group(1).strip()
+        if value and not re.fullmatch(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?", value):
+            return value.strip("\"'")
+        block = [line]
+        for continuation in lines[position + 1:]:
+            if continuation.strip() and not continuation.startswith((' ', '\t')):
+                break
+            block.append(continuation)
+        try:
+            import yaml
+        except ImportError:
+            return ''
+        # Consume only a one-field scalar mapping. Do not construct dates,
+        # integers, aliases or collections from note metadata.
+        source = '\n'.join(block)
+        # Limit accelerated scanning to a restricted word/space scalar subset. YAML
+        # backends disagree on tabs and some punctuation/control sequences;
+        # preserve the Python scanner for all other syntax, never drop it.
+        simple = re.fullmatch(r"scope:[ ]*(?:[|>](?:[1-9][+-]?|[+-][1-9]?)?)?\n[ \w\n\"'-]*", source, re.IGNORECASE)
+        loader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader) if simple else yaml.SafeLoader
+        events = yaml.parse(source, Loader=loader)
+        try:
+            expected = (yaml.events.StreamStartEvent, yaml.events.DocumentStartEvent,
+                        yaml.events.MappingStartEvent, yaml.events.ScalarEvent,
+                        yaml.events.ScalarEvent, yaml.events.MappingEndEvent,
+                        yaml.events.DocumentEndEvent, yaml.events.StreamEndEvent)
+            value_event = None
+            for index, event_type in enumerate(expected):
+                event = next(events)
+                if not isinstance(event, event_type):
+                    return ''
+                if index == 4:
+                    value_event = event
+            # Project selectors are textual identifiers, including names
+            # such as 42, yes and dates. Never construct implicit YAML types.
+            return (value_event.value if value_event.tag in
+                    (None, 'tag:yaml.org,2002:str') else '')
+        except (yaml.YAMLError, ValueError, RecursionError, StopIteration):
+            return ''
+        finally:
+            events.close()
+    return ''
 
 
 def get_scoped_knowledge(project_name: str, max_items: int = 3):
@@ -178,62 +393,91 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
     if os.path.isfile(DB_PATH):
         try:
             conn = sqlite3.connect(DB_PATH)
-            conn.row_factory = sqlite3.Row
-            q1 = f"%{proj_lower}%"
-            q2 = f"%{base_proj}%"
-            rows = conn.execute("""
-                SELECT path, title, truth_state, stale_after, content
-                FROM vault
-                WHERE plane = 'institutional'
-                  AND LOWER(TRIM(COALESCE(truth_state, '')))
-                      IN ('active', 'current', '', 'superseded')
-                  AND (path LIKE ? OR tags LIKE ? OR title LIKE ?
-                       OR path LIKE ? OR tags LIKE ? OR title LIKE ?)
-                ORDER BY (CASE WHEN truth_state = 'superseded' THEN 1 ELSE 0 END) ASC
-                LIMIT 12
-            """, (q1, q1, q1, q2, q2, q2)).fetchall()
-            conn.close()
+            try:
+                conn.row_factory = sqlite3.Row
+                # Old/hand-built indexes remain readable. Only use materialized
+                # scope when version and content digest match this exact row.
+                has_scopes = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='startup_scopes'").fetchone()
+                def scope_matches(content, cached_scope, digest, version):
+                    if (version == 2 and isinstance(cached_scope, str)
+                            and isinstance(content, str)
+                            and digest == hashlib.sha256(content.encode('utf-8')).hexdigest()):
+                        scope = cached_scope
+                    else:
+                        scope = _indexed_startup_scope(content)
+                    return proj_lower in scope or base_proj in scope
+                conn.create_function('startup_scope_matches', 4, scope_matches)
+                scope_args = ("content, s.scope, s.content_sha256, s.parser_version"
+                              if has_scopes else "content, NULL, NULL, NULL")
+                scope_join = "LEFT JOIN startup_scopes s ON s.path = vault.path" if has_scopes else ""
+                # Project names are literal substring selectors, not LIKE syntax.
+                def like_literal(value):
+                    return '%' + value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+                q1 = like_literal(proj_lower)
+                q2 = like_literal(base_proj)
+                rows = conn.execute(f"""
+                    SELECT vault.path AS path, title, truth_state, stale_after, content
+                    FROM vault {scope_join}
+                    WHERE plane = 'institutional'
+                      AND LOWER(TRIM(COALESCE(truth_state, '')))
+                          IN ('active', 'current', '', 'superseded')
+                      AND (vault.path LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'
+                           OR vault.path LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\'
+                           OR startup_scope_matches({scope_args}))
+                    ORDER BY (CASE WHEN truth_state = 'superseded' THEN 1 ELSE 0 END) ASC
+                """, (q1, q1, q1, q2, q2, q2))
 
-            for r in rows:
-                try:
-                    content = _read_startup_note(r["path"])
-                except (OSError, UnicodeError, ValueError):
-                    continue
-                if content != r["content"]:
-                    current = _changed_startup_note(content, r["path"],
-                                                    (proj_lower, base_proj))
-                    if current is not None:
-                        state = current["truth_state"]
-                        if state == "superseded":
-                            superseded_notes.append(current)
-                        elif state in ("active", "current", ""):
-                            active_notes.append(current)
-                    continue
-                fm_match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
-                body = content[fm_match.end():].strip() if fm_match else content
-                summary_lines = []
-                for line in body.splitlines():
-                    if line.startswith("#"):
-                        continue
-                    if line.strip():
-                        summary_lines.append(line.strip())
-                    if len(summary_lines) >= 3:
+                def retain(bucket, note):
+                    # Keep legacy negative slicing; nonnegative quotas need only
+                    # their first items while the other section is still pending.
+                    if max_items < 0 or len(bucket) < max_items:
+                        bucket.append(note)
+
+                for r in rows:
+                    if max_items >= 0 and len(active_notes) >= max_items and len(superseded_notes) >= max_items:
                         break
-                excerpt = " ".join(summary_lines)[:250]
-                truth_state = (r["truth_state"] or "active").strip().lower()
+                    try:
+                        content = _read_startup_note(r["path"])
+                    except (OSError, UnicodeError, ValueError):
+                        continue
+                    if content != r["content"]:
+                        current = _changed_startup_note(content, r["path"],
+                                                        (proj_lower, base_proj))
+                        if current is not None:
+                            state = current["truth_state"]
+                            if state == "superseded":
+                                retain(superseded_notes, current)
+                            elif state in ("active", "current", ""):
+                                retain(active_notes, current)
+                        continue
+                    fm_match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
+                    body = content[fm_match.end():].strip() if fm_match else content
+                    summary_lines = []
+                    for line in body.splitlines():
+                        if line.startswith("#"):
+                            continue
+                        if line.strip():
+                            summary_lines.append(line.strip())
+                        if len(summary_lines) >= 3:
+                            break
+                    excerpt = " ".join(summary_lines)[:250]
+                    truth_state = (r["truth_state"] or "active").strip().lower()
 
-                note_info = {
-                    "file": r["path"],
-                    "title": r["title"],
-                    "truth_state": truth_state,
-                    "stale_after": r["stale_after"] or "",
-                    "excerpt": excerpt
-                }
+                    note_info = {
+                        "file": r["path"],
+                        "title": r["title"],
+                        "truth_state": truth_state,
+                        "stale_after": r["stale_after"] or "",
+                        "excerpt": excerpt
+                    }
 
-                if truth_state == "superseded":
-                    superseded_notes.append(note_info)
-                elif truth_state in ("active", "current", ""):
-                    active_notes.append(note_info)
+                    if truth_state == "superseded":
+                        retain(superseded_notes, note_info)
+                    elif truth_state in ("active", "current", ""):
+                        retain(active_notes, note_info)
+
+            finally:
+                conn.close()
 
             return active_notes[:max_items], superseded_notes[:max_items]
         except (sqlite3.Error, OSError):
@@ -246,9 +490,8 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
             continue
         for f in sorted(glob.glob(os.path.join(cat_dir, "*.md"))):
             try:
-                with open(f, "r", encoding="utf-8") as fp:
-                    content = fp.read()
-            except OSError:
+                content = _read_startup_note(os.path.relpath(f, VAULT_DIR))
+            except (OSError, UnicodeError, ValueError):
                 continue
 
             fm_match = re.match(r"^---\n(.*?)\n---", content, re.DOTALL)
@@ -256,12 +499,12 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
                 continue
             fm = fm_match.group(1)
 
-            scope_m = re.search(r"scope:\s*[\"']?([^\"'\n]+)[\"']?", fm, re.IGNORECASE)
-            tags_m = re.findall(r"-\s*([a-zA-Z0-9_-]+)", fm)
+            scope = _fallback_startup_scope(fm)
+            tags_m = _startup_tags(fm)
 
             matches_proj = False
             for p in (proj_lower, base_proj):
-                if scope_m and p in scope_m.group(1).lower().replace("_", "-"):
+                if scope and p in scope.lower().replace("_", "-"):
                     matches_proj = True
                     break
                 elif any(p in t.lower().replace("_", "-") for t in tags_m):
@@ -271,13 +514,9 @@ def get_scoped_knowledge(project_name: str, max_items: int = 3):
             if not matches_proj:
                 continue
 
-            title_m = re.search(r"title:\s*[\"']?([^\"'\n]+)[\"']?", fm)
-            title = title_m.group(1) if title_m else os.path.basename(f)
-            truth_m = re.search(r"^truth_state:[ \t]*(.*)$", fm, re.MULTILINE)
-            truth_state = truth_m.group(1).strip().strip("\"'").lower() if truth_m else "active"
-
-            stale_m = re.search(r"^stale_after:[ \t]*(.*)$", fm, re.MULTILINE)
-            stale_after = stale_m.group(1).strip().strip("\"'") if stale_m else ""
+            title = _startup_title(fm, os.path.basename(f))
+            truth_state = _startup_last_truth_state(fm)
+            stale_after = _startup_last_scalar(fm, "stale_after")
 
             body = content[fm_match.end():].strip()
             summary_lines = []

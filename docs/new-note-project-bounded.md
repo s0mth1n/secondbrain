@@ -1,0 +1,11 @@
+# Bound optional project omission to Markdown-only capsules
+
+314 was held and never adopted. Independent QA found that its absent/untracked YAML omission also turned unknown explicit projects and dangling/directory YAML entries from partial failure into success. The author's claim that unknown-project behavior was unchanged was wrong. Original source, full passing suites and independent QA evidence are preserved, not overwritten.
+
+315 omits the optional YAML commit path only when that path is untracked, truly absent (neither an existing entry nor a dangling symlink), and the matching Markdown capsule is an existing regular file. The supported Markdown-only repair remains. Unknown/odd explicit projects and nonregular YAML entries retain the previous Git failure or staged-work deferral, rather than gaining new successful broken-link outcomes. Tracked YAML deletion, ignored existing YAML and preexisting staged-work behavior remain unchanged.
+
+This deliberately retains adverse legacy partial-write behavior outside the narrow Markdown-only repair. It does not validate project names, repair unknown capsule links, sandbox symlinks or make Git commits transactional. A regular Markdown symlink is still treated under existing -f behavior. The precheck and later use can race. Explicit project names with traversal-like syntax are not newly validated by this change.
+
+One new test exercises 16 fixtures across unknown/space/dash/pathspec-like names, dangling YAML, directory YAML, FIFO YAML and ignored YAML, with and without preexisting staged work. It asserts the existing nonzero partial outcome or unchanged staged deferral, canonical note existence, no commit and staged-state preservation where applicable. Combined with 314's 48-case test, the ordinary supported Markdown/YAML/both/tracked-deleted matrix remains green. Held 314 fails seven bounded-scope cases. No 315 fixture faults or candidate failures. Full 298-module results: unittest 1,137 tests, 2 skipped and 2 expected failures; pytest 1,134 passed, 2 skipped and 2 xfailed. A/D frameworks run separately; inherited Git configuration unset for hook tests as before.
+
+Main remains adopted 313 until exact independent approval of the replacement. No live vault, rollout, push or publication.

@@ -1,0 +1,9 @@
+# Normalize equivalent lexical INDEX target paths
+
+300 remains held, not adopted. Independent QA showed [[brain/../brain/notes/zq9]] could gain a duplicate row although298 recognized it. This is an equivalent same-path target, not a different-category collision. Original QA300 report/probe/logs retained alongside the earlier299 regression evidence.
+
+301 normalizes extracted target paths with posixpath.normpath before comparing exact bare slug or vault-relative note path. This handles leading and internal dot segments lexically without consulting the filesystem or resolving symlinks. Normalized different-category, parent-escape and absolute targets do not suppress the new note's own row.
+
+Expanded membership tests cover66 cases across note/lesson/decision: normalized same-path internal dot segments, ordinary prior exact forms, all five299legacy repairs and actual bracket-title delete/recreate; normalized other-category, ../slug and /slug collisions still register once. Baseline300 fails the equivalent-path assertions; candidate passes. Full284modules1111 unittest and1108 pytest passed,2 expected failures/xfails and2 pytest skips. Inherited Git-config exclusion unchanged. No candidate failures, fixture faults or timeouts this checkpoint. Earlier300budget interruption and299actual regressions remain in cumulative evidence.
+
+Lexical POSIX equivalence only, not OS filesystem equivalence: symlink paths, casefolding, percent escapes, nested bracket targets and exotic syntax remain outside qualification. Code/comments or unmatched alias prefixes may still count as registrations. Missing/mismatched table headers still claim registration without a row; other title/control/Markdown delimiters, tags/project encoding, date/provenance, partial commit and concurrency limits remain. No live vault, rollout, hooks/timers or publication.

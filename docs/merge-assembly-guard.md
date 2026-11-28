@@ -1,0 +1,11 @@
+# Stage output assembly before touching the result
+
+A targeted cat wrapper failing rc74 only while reading merged_fm.yaml caused 280 to truncate an existing result to the opening fence before failing. The original result was lost even though the merge computations had succeeded. This is an injected component-read failure, not a recorded disk incident.
+
+The driver now assembles fences, merged frontmatter and merged body into a private temporary file. Each component status is checked. Assembly failure prints an incomplete diagnostic and returns 2 without opening OUTPUT. Only after successful assembly does the existing destination copy occur. This intentionally does not implement atomic replacement: final copy failure can still truncate or partially write the result. Preserving the previous destination and symlink write semantics avoids silently changing file identity/mode behavior in this scoped repair.
+
+Focused tests cover failed frontmatter component reads and failed body component reads with and without frontmatter, with output pre-existing or absent. The wrappers emit partial invalid stdout before rc74; all six cases return 2, preserve old output or leave it absent, retain injected stderr and clean the temporary directory. Four pass-through clean/conflict controls cover plain and frontmatter output with expected rc0/1. All 17 focused merge tests pass. Baseline fails the new refusal/output guarantee; the original captured result is just an opening fence after failure.
+
+Limits: final destination open/copy/write remains non-atomic and can fail after truncation. Output aliasing, permissions, links, disk-full and signal behavior during that final copy are unchanged and not newly qualified. Audit log and temporary files precede failure; no zero-side-effect guarantee. Input races, cached first-line staleness, malformed YAML, log/mktemp errors, resource bounds, root/non-POSIX and user Git deployment are outside this change. No live vaults or hooks touched.
+
+Full 266 modules in four partitions: unittest 1072 (225 + 336 + 281 + 230), 2 skipped, 2 expected failures. Pytest 1069 passed (223 + 335 + 281 + 230), 2 skipped, 2 xfailed. No candidate assertion failures or fixture faults.

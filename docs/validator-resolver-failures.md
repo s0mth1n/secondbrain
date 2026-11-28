@@ -1,0 +1,5 @@
+# Validator resolver operational failures
+
+The validator treats a resolver status outside 0, 1 and 2 as an incomplete validation, exits 2 and emits no final summary or JSON object. This applies to the broken-link pass and alias-detail pass, including a missing resolver executable. A resolver status 3 means its filesystem inspection could not verify resolution; previously it was collapsed into an ordinary broken-link finding.
+
+Existing status 0 (found), 1 (absent) and 2 (ambiguous) treatment is unchanged. Ambiguous requests still count as broken links under the existing validator policy, not a separate category. Successful JSON emission still exits zero even with findings; summary findings retain exit 1. Status-0 empty output and downstream alias handling keep legacy behavior. This is not full resolver reliability, race protection, complete traversal or grammar alignment. Operational failure now refuses partial findings, so callers must handle exit 2 with empty stdout. No source or index writes are introduced.

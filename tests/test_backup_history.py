@@ -152,6 +152,41 @@ m.history_snapshot=paused;m.archive(sys.argv[2],sys.argv[3])
      if kind=='directory':db.rmdir()
      else:db.unlink()
 
+ def test_observed_source_replacement_refuses_before_export_or_archive_publication(self):
+  for kind in ('symlink','regular','missing','directory','fifo'):
+   for at in ('connect','export'):
+    for direct in (False, True):
+     if kind=='fifo' and at=='connect':continue  # SQLite path open itself may block.
+     with self.subTest(kind=kind,at=at,direct=direct), tempfile.TemporaryDirectory() as temp:
+      root=Path(temp);vault=root/'vault';side=vault/'.secondbrain';side.mkdir(parents=True)
+      source=side/'vault.fts5.db';outside=root/'outside.db';destination=root/'output'
+      for db,value in ((source,'inside'),(outside,'outside')):
+       with sqlite3.connect(db) as c:c.execute('CREATE TABLE access_log(value TEXT)');c.execute('INSERT INTO access_log VALUES (?)',(value,))
+      destination.write_bytes(b'PRIOR');real=sqlite3.connect;swapped=False;marker=root/'swapped'
+      def connect(database,*args,**kwargs):
+       nonlocal swapped
+       # Force substitution after lstat, at SQLite source open or export open.
+       is_source=str(database).startswith('file:')
+       if not swapped and ((at=='connect' and is_source) or (at=='export' and not is_source and str(database).endswith('history.db'))):
+        swapped=True;marker.touch();source.rename(side/'old.db')
+        if kind=='symlink':source.symlink_to(outside)
+        elif kind=='regular':
+         import shutil
+         shutil.copyfile(outside,source)
+        elif kind=='directory':source.mkdir()
+        elif kind=='fifo':os.mkfifo(source)
+       return real(database,*args,**kwargs)
+      # Symlink and regular substitutions can connect successfully. Other
+      # source-open variants may fail inside SQLite first; both must refuse.
+      with mock.patch.object(backup.sqlite3,'connect',side_effect=connect):
+       with self.assertRaises((ValueError,sqlite3.Error)):
+        if direct:backup.history_snapshot(source,destination)
+        else:backup.archive(vault,destination)
+      self.assertTrue(marker.exists())
+      self.assertEqual(destination.read_bytes(),b'PRIOR')
+      self.assertEqual([p.name for p in root.iterdir() if p.name.startswith('.sb-backup-')],[])
+      with real(outside) as c:self.assertEqual(c.execute('SELECT value FROM access_log').fetchone()[0],'outside')
+
  def test_history_database_symlink_refused(self):
   side=self.v/'.secondbrain';side.mkdir();outside=self.root/'outside.db';outside.write_bytes(b'outside')
   (side/'vault.fts5.db').symlink_to(outside)

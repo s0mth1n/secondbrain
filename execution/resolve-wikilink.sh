@@ -44,158 +44,124 @@ if [[ "$VAULT_PATH" != "$VAULT_ROOT" ]]; then
     search_paths+=("$VAULT_ROOT")
 fi
 
-# Only emit files whose real path remains inside an approved search root.
-# This rejects both traversal targets and symlinks escaping the vault.
-emit_if_contained() {
-    local candidate="$1"
-    local candidate_real
-    local root_real
-    [[ -f "$candidate" ]] || return 1
-    candidate_real=$(realpath -e -- "$candidate" 2>/dev/null || true)
-    [[ -n "$candidate_real" ]] || return 1
-    for search_dir in "${search_paths[@]}"; do
-        [[ -d "$search_dir" ]] || continue
-        root_real=$(realpath -e -- "$search_dir" 2>/dev/null || true)
-        [[ -n "$root_real" ]] || continue
-        if [[ "$candidate_real" == "$root_real" || "$candidate_real" == "$root_real"/* ]]; then
-            printf '%s\n' "$candidate_real"
-            return 0
-        fi
-    done
-    return 1
-}
+# One lookup pass per search root. User text is literal data, never a find
+# pattern or a regular expression. Ambiguity is not absence (exit 2 vs 1).
+python3 - "$LINK_TARGET" "${search_paths[@]}" <<'PYEOF'
+import os
+from pathlib import Path
+import re
+import stat
+import sys
 
-for search_dir in "${search_paths[@]}"; do
-    [[ ! -d "$search_dir" ]] && continue
+target, *roots = sys.argv[1:]
+normalized = target.replace('-', ' ')
+approved = [Path(root).resolve() for root in roots if Path(root).is_dir()]
 
-    # Directory-qualified links are vault-relative. Test the joined path
-    # directly; find(1) -name patterns do not match slash-separated paths.
-    if [[ "$LINK_TARGET" == */* ]]; then
-        exact_path="$search_dir/${LINK_TARGET}.md"
-        if [[ -f "$exact_path" ]] && emit_if_contained "$exact_path"; then
-            exit 0
-        fi
-    fi
+class LookupError_(Exception):
+    pass
 
-    # Priority 1: Exact match on relative path
-    result=$(find "$search_dir" -type f -name "${LINK_TARGET}.md" 2>/dev/null | head -n 1)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
 
-    # Priority 2: Case-insensitive match on relative path
-    result=$(find "$search_dir" -type f -iname "${LINK_TARGET}.md" 2>/dev/null | head -n 1)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
+def contained(path):
+    try:
+        real = path.resolve(strict=True)
+        if not any(real.is_relative_to(root) for root in approved):
+            return None
+        info = real.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise LookupError_(f'Cannot verify non-regular lookup source: {path}')
+        return real
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError) as exc:
+        raise LookupError_(f'Cannot inspect lookup source {path}: {exc}') from exc
 
-    # A path-qualified link must resolve exactly. Do not redirect it to a
-    # same-named file in another directory through stem or title fallbacks.
-    if [[ "$LINK_TARGET" == */* ]]; then
-        continue
-    fi
 
-    # Priority 3: Match on filename stem (exact then case-insensitive)
-    result=$(find "$search_dir" -type f -name "${base}.md" 2>/dev/null | head -n 1)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
+def select(paths):
+    matches = sorted({str(real) for path in paths if (real := contained(path)) is not None})
+    if len(matches) > 1:
+        print('Ambiguous target ' + repr(target) + ': ' + ', '.join(matches) + '. Use an exact vault-relative path.', file=sys.stderr)
+        raise SystemExit(2)
+    if matches:
+        print(matches[0])
+        raise SystemExit(0)
 
-    result=$(find "$search_dir" -type f -iname "${base}.md" 2>/dev/null | head -n 1)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
 
-    # Priority 4: Match on frontmatter title or aliases (exact or bounded)
-    result=$(python3 - "$search_dir" "$LINK_TARGET" <<'PYEOF'
-import sys, os, re
+def head(path, limit=4096):
+    real = contained(path)
+    if real is None:
+        return ''
+    fd = None
+    try:
+        fd = os.open(real, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise LookupError_(f'Cannot read non-regular lookup source: {path}')
+        current = real.stat()
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise LookupError_(f'Lookup source changed during inspection: {path}')
+        with os.fdopen(fd, 'r', encoding='utf-8', errors='ignore', closefd=False) as stream:
+            return stream.read(limit)
+    except OSError as exc:
+        raise LookupError_(f'Cannot read lookup source {path}: {exc}') from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
 
-vault, target = sys.argv[1], sys.argv[2].strip().lower()
 
-for root, dirs, files in os.walk(vault):
-    dirs[:] = [d for d in dirs if not d.startswith('.')]
-    for f in files:
-        if not f.endswith('.md'):
+def files(root):
+    result = []
+    def failure(exc):
+        raise LookupError_(f'Cannot scan lookup directory: {exc}')
+    for directory, dirs, names in os.walk(root, onerror=failure):
+        dirs[:] = sorted(dirs)
+        for name in sorted(names):
+            if name.lower().endswith('.md'):
+                result.append(Path(directory) / name)
+    return result
+
+
+try:
+    for root_arg in roots:
+        root = Path(root_arg)
+        if not root.is_dir():
             continue
-        p = os.path.join(root, f)
-        try:
-            with open(p, 'r', encoding='utf-8', errors='ignore') as fp:
-                head = fp.read(4096)
-        except OSError:
+        if '/' in target:
+            select([root / (target + '.md')])
+            # Qualified requests never borrow another basename or title.
             continue
-        m = re.match(r'^---\n(.*?)\n---', head, re.DOTALL)
-        if not m:
-            continue
-        fm = m.group(1)
-        for line in fm.splitlines():
-            line_str = line.strip()
-            if line_str.startswith('wiki_key:'):
-                val = line_str.split(':', 1)[1].strip().strip('"\'').lower()
-                if val == target:
-                    print(p)
-                    sys.exit(0)
-            if line_str.startswith('title:'):
-                val = line_str.split(':', 1)[1].strip().strip('"\'').lower()
-                if val == target:
-                    print(p)
-                    sys.exit(0)
-            if line_str.startswith('aliases:'):
-                val = line_str.split(':', 1)[1].strip().strip('[]')
-                aliases = [a.strip().strip('"\'').lower() for a in val.split(',') if a.strip()]
-                if target in aliases:
-                    print(p)
-                    sys.exit(0)
+        candidates = files(root)
+        select([p for p in candidates if p.name == target + '.md'])
+        select([p for p in candidates if p.name.lower() == (target + '.md').lower()])
+        metadata = []
+        headings = []
+        normalized_titles = []
+        for path in candidates:
+            if any(part.startswith('.') for part in path.relative_to(root).parts[:-1]):
+                continue
+            text = head(path)
+            match = re.match(r'^---\n(.*?)\n---', text, re.DOTALL)
+            if match:
+                for line in match.group(1).splitlines():
+                    key, sep, value = line.strip().partition(':')
+                    if not sep:
+                        continue
+                    value = value.strip().strip('"\'').lower()
+                    if key in ('wiki_key', 'title') and value == target.strip().lower():
+                        metadata.append(path)
+                    if key == 'aliases':
+                        aliases = [a.strip().strip('"\'').lower() for a in value.strip('[]').split(',')]
+                        if target.strip().lower() in aliases:
+                            metadata.append(path)
+                    if key == 'title' and value == normalized.strip().lower():
+                        normalized_titles.append(path)
+            if any(re.fullmatch(r'#\s+(.+?)\s*', line) and re.fullmatch(r'#\s+(.+?)\s*', line).group(1).strip().lower() == target.lower() for line in head(path, -1).splitlines()):
+                headings.append(path)
+        select(metadata)
+        select(headings)
+        select([p for p in candidates if p.name.lower() == (normalized + '.md').lower()])
+        select(normalized_titles)
+except LookupError_ as exc:
+    print(str(exc) + '; target resolution unverified.', file=sys.stderr)
+    raise SystemExit(3)
+raise SystemExit(1)
 PYEOF
-)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
-
-    # Priority 5: Match on H1 heading (exact, case-insensitive)
-    result=$(rg -i --type md -l "^#\s+${LINK_TARGET}\s*$" "$search_dir" 2>/dev/null | head -n 1 || true)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
-
-    # Priority 6: Normalized match (dashes <-> spaces)
-    result=$(find "$search_dir" -type f -iname "${normalized}.md" 2>/dev/null | head -n 1 || true)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
-
-    result=$(python3 - "$search_dir" "$normalized" <<'PYEOF'
-import sys, os, re
-
-vault, target = sys.argv[1], sys.argv[2].strip().lower()
-
-for root, dirs, files in os.walk(vault):
-    dirs[:] = [d for d in dirs if not d.startswith('.')]
-    for f in files:
-        if not f.endswith('.md'):
-            continue
-        p = os.path.join(root, f)
-        try:
-            with open(p, 'r', encoding='utf-8', errors='ignore') as fp:
-                head = fp.read(4096)
-        except OSError:
-            continue
-        m = re.match(r'^---\n(.*?)\n---', head, re.DOTALL)
-        if not m:
-            continue
-        fm = m.group(1)
-        for line in fm.splitlines():
-            line_str = line.strip()
-            if line_str.startswith('title:'):
-                val = line_str.split(':', 1)[1].strip().strip('"\'').lower()
-                if val == target:
-                    print(p)
-                    sys.exit(0)
-PYEOF
-)
-    if [[ -n "$result" ]] && emit_if_contained "$result"; then
-        exit 0
-    fi
-
-done
-
-exit 1

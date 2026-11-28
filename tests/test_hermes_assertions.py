@@ -36,6 +36,28 @@ class HermesAssertionTests(fixture.VaultCase):
         self.assertTrue(read['content'].endswith('beta'))
         self.assertEqual(before,{str(p):p.read_bytes() for p in self.vault.rglob('*') if p.is_file()})
 
+    def test_native_search_literal_query_operand_and_real_logging_state(self):
+        import sqlite3
+        note = self.vault / 'brain/notes/flags.md'
+        note.write_text('---\ntitle: Flags\n---\nhelp vault strict log access query')
+        subprocess.run([sys.executable, str(self.vault / 'execution/indexer.py'), '--rebuild', str(self.vault)], capture_output=True, check=True)
+        db = self.vault / '.secondbrain/vault.fts5.db'
+        with sqlite3.connect(db) as conn:
+            conn.execute('CREATE TABLE access_log(id INTEGER PRIMARY KEY,path TEXT,query TEXT,ts REAL)')
+            conn.execute("INSERT INTO access_log VALUES(1,'sentinel',NULL,0)")
+        real_run = subprocess.run
+        commands = []
+        def recorded(cmd, *args, **kwargs):
+            commands.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+        with patch('subprocess.run', side_effect=recorded):
+            for query in ['--help', '--vault', '--strict', '--log-access']:
+                result = self.call('search', {'query': query})
+                self.assertIsInstance(result, list)
+                self.assertEqual(commands[-1][2:4], ['--query', query])
+        with sqlite3.connect(db) as conn:
+            self.assertEqual(conn.execute('SELECT path FROM access_log').fetchall(), [('sentinel',)])
+
     def test_authoritative_schema_parity_and_bundle(self):
         import assertion_tools
         import mcp_server

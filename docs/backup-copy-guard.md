@@ -1,0 +1,11 @@
+# Configured copy failure is not backup completion
+
+An actual configured local off-box destination that was a regular file made mkdir fail, yet backup-vault continued rotation, deleted the prior local tarball and returned zero with Backup complete. The retained assessment demonstrates this on a synthetic vault.
+
+Explicitly check mkdir/cp or scp status. A copy failure or unavailable scp now returns 2 after retaining completed local artifacts and before rotation, without Backup complete. Existing tool stderr remains visible. Copy the artifacts that actually exist: a non-Git vault has only a tarball, so it no longer tries to copy an absent bundle. The local-copy success message is printed only after the copy command succeeds.
+
+Three focused tests pass: actual bad local destination and injected scp73 preserve prior+new local tarballs, skip completion/rotation and leave no staging dir; non-Git local copy succeeds with one byte-identical tarball and ordinary KEEP=1 rotation. Separate controls verify actual Git bundle+tar copy bytes and injected unavailable scp via a BASH_ENV command wrapper. The unavailable control is injection, not a missing package or real network incident. No network copy was made. Baseline assertions fail; no candidate assertion failures or fixture faults.
+
+Full 277 modules: unittest 1096 (268 + 236 + 340 + 252), 2 skipped, 2 expected failures. Pytest 1093 passed (268 + 235 + 338 + 252), 2 skipped, 2 xfailed. Tests exclude inherited hooks-disabling Git configuration as documented in 283.
+
+Failure now blocks callers with rc2 where they previously saw zero, and skips rotation, so repeated failing copies can consume storage. Local artifacts are already published; partial destination copies may exist and are not rolled back. A successful cp/scp exit is not a remote durability, hash or restore proof. No atomic multi-artifact publication, concurrent-run lock, remote retry, crash cleanup or rotation-discovery repair was added. Destination trust/authorization, spaces/newlines/option-shaped remote destinations, timers/hooks/network policy and source mutation after snapshots remain separate. No live vault, network service, rollout or migration qualification.

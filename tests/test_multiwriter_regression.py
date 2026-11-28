@@ -122,6 +122,14 @@ class LegacyWriterCoordinationTests(MultiProcessVaultMixin, unittest.TestCase):
 
     def test_new_note_blocks_while_store_holds_lock(self):
         import fcntl
+        # Exercise lock coordination in a real Git vault, not the old
+        # non-repository false-success/staged-deferral path.
+        (self.vault / ".gitignore").write_text('.secondbrain/\n')
+        for args in (["init", "-q"], ["config", "user.name", "Synthetic"],
+                     ["config", "user.email", "synthetic@example.invalid"],
+                     ["add", "."], ["commit", "-qm", "fixture"]):
+            subprocess.run(["git", "-C", str(self.vault), *args],
+                           env=self.env, check=True, capture_output=True)
         lock_dir = self.vault / ".secondbrain"
         lock_dir.mkdir(exist_ok=True)
         fd = os.open(str(lock_dir / "write.lock"), os.O_CREAT | os.O_RDWR)

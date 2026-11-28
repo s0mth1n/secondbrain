@@ -56,12 +56,14 @@ import argparse
 import contextlib
 import datetime
 import fcntl
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -172,10 +174,12 @@ def log_revision(vault: str, rel_path: str, revision: str, op: str,
                  datetime.datetime.now(datetime.timezone.utc).timestamp()),
             )
             conn.commit()
+            return True
         finally:
             conn.close()
     except (sqlite3.Error, OSError) as exc:
         print(f"warning: revision log write failed: {exc}", file=sys.stderr)
+        return False
 
 
 def _validate_slug(slug: str):
@@ -242,8 +246,18 @@ def _run_indexer(vault: str, *args, timeout=120) -> bool:
 
 def _fts_upsert(vault: str, abs_path: str):
     """Index a written note; fall back to a full rebuild if upsert fails."""
-    if not _run_indexer(vault, "--upsert", abs_path, timeout=60):
-        _run_indexer(vault, "--rebuild", vault)
+    if _run_indexer(vault, "--upsert", abs_path, timeout=60):
+        return True
+    return _run_indexer(vault, "--rebuild", vault)
+
+
+def _write_outcome(history_ok, retrieval_ok):
+    # A completed indexer operation does not prove this exact revision remains
+    # indexed after concurrent writers. Unknown helper returns are not success.
+    def state(value, completed):
+        return completed if value is True else ('failed' if value is False else 'unverified')
+    return {"canonical": "written", "revision_log": state(history_ok, "recorded"),
+            "retrieval": state(retrieval_ok, "operation_completed")}
 
 
 def _ensure_index(vault: str) -> bool:
@@ -251,6 +265,41 @@ def _ensure_index(vault: str) -> bool:
     if os.path.isfile(db_path(vault)):
         return True
     return _run_indexer(vault, "--rebuild", vault)
+
+
+def _validate_capture_metadata(title, tags):
+    """Accept only values unchanged by existing YAML and line parsers.
+
+    Do not silently escape values: current indexer/dedup do not decode YAML
+    string escapes. Keep the scaffold and accepted on-disk shapes unchanged.
+    """
+    if not isinstance(title, str):
+        raise ValueError('title must be a string')
+    if not isinstance(tags, (list, tuple)) or any(not isinstance(tag, str) for tag in tags):
+        raise ValueError('tags must be a list or tuple of strings')
+    for field, values in (('title', [title]), ('tag', tags)):
+        for value in values:
+            if any(ord(c) < 32 or ord(c) == 127 or c in '\u0085\u2028\u2029' for c in value):
+                raise ValueError(field + ' must not contain line breaks or control characters')
+    try:
+        import yaml
+    except ImportError as exc:
+        raise ValueError('capture metadata validation requires project dependency PyYAML') from exc
+    fragment = 'title: "' + title + '"\ntags:\n' + ''.join('  - ' + tag + '\n' for tag in tags)
+    try:
+        parsed = yaml.safe_load(fragment)
+    except yaml.YAMLError as exc:
+        raise ValueError('title or tags cannot be represented by the current metadata format') from exc
+    if not isinstance(parsed, dict) or parsed.get('title') != title or parsed.get('tags') != list(tags):
+        raise ValueError('title or tags change value in the current YAML metadata format')
+    # Match the unchanged effective-title and block-tag line parsers too.
+    effective_title = ('"' + title + '"').strip().strip("\"'")
+    if effective_title != title:
+        raise ValueError('title changes value in the current title parser')
+    for tag in tags:
+        effective_tag = ('- ' + tag).strip().lstrip('- ').strip("\"'")
+        if not effective_tag or effective_tag.startswith('#') or effective_tag != tag:
+            raise ValueError('tag changes value in the current tag parser')
 
 
 def _scaffold(okf_type: str, title: str, slug: str, body: str, tags: list,
@@ -301,11 +350,20 @@ def create_note(vault: str, note_type: str, slug: str, title: str = "",
     today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
     filename = f"{today}-{slug}.md" if dated else f"{slug}.md"
     rel_path = f"{directory}/{filename}"
+    if not isinstance(title, str):
+        raise ValueError("title must be a string")
     if not title:
         title = slug.replace("-", " ").title()
-    tags = list(tags or [])
+    if tags is None:
+        tags = []
+    if not isinstance(tags, (list, tuple)):
+        raise ValueError("tags must be a list or tuple of strings")
+    tags = list(tags)
+    if any(not isinstance(tag, str) for tag in tags):
+        raise ValueError("tags must contain only strings")
     if key not in [t.lower() for t in tags]:
         tags.insert(0, key)
+    _validate_capture_metadata(title, tags)
 
     # Index-backed similarity is advisory. Canonical hard checks below run
     # under the write lock even if this derived index is stale or missing.
@@ -345,10 +403,11 @@ def create_note(vault: str, note_type: str, slug: str, title: str = "",
         _atomic_write(dest, _scaffold(okf_type, title, slug, body, tags,
                                       today, stale))
         revision = note_revision(dest)
-        log_revision(vault, rel_path, revision, "create", actor, source)
-    _fts_upsert(vault, dest)
+        history_ok = log_revision(vault, rel_path, revision, "create", actor, source)
+    retrieval_ok = _fts_upsert(vault, dest)
     return {"path": rel_path, "revision": revision,
-            "duplicates": duplicates["similar"]}
+            "duplicates": duplicates["similar"],
+            "write_outcome": _write_outcome(history_ok, retrieval_ok)}
 
 
 def update_note(vault: str, rel_path: str, expected_revision: str,
@@ -378,9 +437,10 @@ def update_note(vault: str, rel_path: str, expected_revision: str,
             new_text = content.rstrip() + "\n"
         _atomic_write(dest, new_text)
         revision = note_revision(dest)
-        log_revision(vault, rel_path, revision, "update", actor, source)
-    _fts_upsert(vault, dest)
-    return {"path": rel_path, "revision": revision}
+        history_ok = log_revision(vault, rel_path, revision, "update", actor, source)
+    retrieval_ok = _fts_upsert(vault, dest)
+    return {"path": rel_path, "revision": revision,
+            "write_outcome": _write_outcome(history_ok, retrieval_ok)}
 
 
 def revision_history(vault: str, rel_path: str = None, limit: int = 20) -> list:
@@ -411,6 +471,127 @@ def revision_history(vault: str, rel_path: str = None, limit: int = 20) -> list:
         conn.close()
 
 
+class ReadUnverifiedError(ValueError):
+    """A lookup source could not be read as one regular-file snapshot."""
+
+
+class _FiniteIdentityReader(io.RawIOBase):
+    """Borrow an fd, reading no bytes beyond its observed initial extent."""
+    def __init__(self, fd, size):
+        super().__init__()
+        self.fd = fd
+        self.remaining = size
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.remaining <= 0:
+            return 0
+        data = os.read(self.fd, min(len(buffer), self.remaining))
+        buffer[:len(data)] = data
+        self.remaining -= len(data)
+        return len(data)
+
+
+def _opening_identity_head(stream):
+    """Verify finite-stream framing, retaining the legacy 2048-char head."""
+    head = ''
+    offset = 0
+    blank = True
+    prefix = ''
+    tail_ok = True
+    first = True
+    while True:
+        piece = stream.readline(4096)
+        eof = not piece
+        if piece:
+            head += piece[:max(0,2048-len(head))]
+            offset += len(piece)
+            content = piece[:-1] if piece.endswith('\n') else piece
+            if first:
+                first=False
+                if content.startswith('\ufeff'): content=content[1:]
+            blank = blank and not content.strip(' \t')
+            need=3-len(prefix);prefix+=content[:need]
+            tail_ok=tail_ok and not content[need:].strip(' \t')
+        if eof or piece.endswith('\n'):
+            if prefix=='---' and tail_ok:
+                opening_end=offset
+                break
+            if not blank or eof:return None
+            blank=True;prefix='';tail_ok=True
+    line_start=offset
+    prefix='';tail_ok=True
+    # Complete internal lines are checked by the regular-expression engine.
+    # Only an unfinished physical line carries bounded state between chunks.
+    fence=re.compile(r'^---[ \t]*(?=\n)',re.MULTILINE)
+    while True:
+        piece=stream.read(4096)
+        if not piece:
+            return head[opening_end:line_start] if prefix=='---' and tail_ok else None
+        head+=piece[:max(0,2048-len(head))]
+        lf=piece.find('\n')
+        first_part=piece if lf<0 else piece[:lf]
+        need=3-len(prefix);prefix+=first_part[:need]
+        tail_ok=tail_ok and not first_part[need:].strip(' \t')
+        if lf<0:
+            offset+=len(piece)
+            continue
+        if prefix=='---' and tail_ok:return head[opening_end:line_start]
+        start=lf+1
+        match=fence.search(piece,start)
+        if match:return head[opening_end:offset+match.start()]
+        last=piece.rfind('\n')+1
+        remainder=piece[last:]
+        line_start=offset+last
+        prefix=remainder[:3]
+        tail_ok=not remainder[3:].strip(' \t')
+        offset+=len(piece)
+
+def _read_identity_head(vault, rel_path):
+    path = _resolve_inside(vault, rel_path)
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ReadUnverifiedError(f"read unverified for {rel_path!r}: not a regular file")
+        with io.TextIOWrapper(io.BufferedReader(_FiniteIdentityReader(fd, before.st_size)),
+                              encoding='utf-8', errors='replace') as stream:
+            result = _opening_identity_head(stream)
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ReadUnverifiedError(f"read unverified for {rel_path!r}: file changed during read")
+        return result
+    except OSError as exc:
+        raise ReadUnverifiedError(f"read unverified for {rel_path!r}: {exc}") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _read_regular_note(vault, rel_path, limit=-1):
+    path = _resolve_inside(vault, rel_path)
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0))
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode):
+            raise ReadUnverifiedError(f"read unverified for {rel_path!r}: not a regular file")
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            data = stream.read(limit)
+        after = os.fstat(fd)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ReadUnverifiedError(f"read unverified for {rel_path!r}: file changed during read")
+        return data
+    except OSError as exc:
+        raise ReadUnverifiedError(f"read unverified for {rel_path!r}: {exc}") from exc
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def read_note(vault: str, path_or_key: str) -> dict:
     """Read an exact vault-relative path or one unambiguous title/slug/wiki_key.
 
@@ -419,13 +600,16 @@ def read_note(vault: str, path_or_key: str) -> dict:
     """
     vault = vault_root(vault)
     rel = path_or_key.strip()
-    candidate = rel if rel.endswith(".md") and os.path.isfile(
+    candidate = rel if rel.endswith(".md") and os.path.lexists(
         os.path.join(vault, rel)) else None
     if candidate is None:
         # Scan frontmatter/stems directly: no index dependency for reads.
         wanted = rel.lower()
         matches = set()
-        for root, dirs, files in os.walk(vault):
+        def scan_error(exc):
+            raise ReadUnverifiedError(
+                f"read unverified for {exc.filename!r}: could not scan directory: {exc}") from exc
+        for root, dirs, files in os.walk(vault, onerror=scan_error):
             dirs[:] = [d for d in dirs if not d.startswith('.') and d != '.venv']
             for existing in files:
                 if not existing.endswith('.md'):
@@ -433,27 +617,40 @@ def read_note(vault: str, path_or_key: str) -> dict:
                 stem = existing[:-3].lower()
                 stripped = re.sub(r"^\d{4}-\d{2}-\d{2}-", "", stem)
                 path = os.path.join(root, existing)
+                if os.path.islink(path):
+                    # A known dangling, looping or outside link cannot supply
+                    # a readable contained note identity. This exclusion is
+                    # not permission to skip unreadable eligible regular files.
+                    try:
+                        resolved = Path(path).resolve(strict=True)
+                    except (FileNotFoundError, RuntimeError):
+                        continue
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            continue
+                        raise ReadUnverifiedError(f"read unverified for {path!r}: {exc}") from exc
+                    if not resolved.is_relative_to(Path(vault).resolve()):
+                        continue
                 if wanted in (stem, stripped):
                     matches.add(os.path.relpath(path, vault))
                     continue
-                try:
-                    with open(path, 'r', encoding='utf-8', errors='ignore') as fp:
-                        head = fp.read(2048)
-                except OSError:
+                # Failure cannot silently remove a possible competing alias.
+                fm = _read_identity_head(vault, os.path.relpath(path, vault))
+                if fm is None:
                     continue
-                # Only a complete opening metadata block supplies aliases.
-                # Body examples and clipped/unclosed headers are not identity.
-                metadata = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)",
-                                    head, re.DOTALL)
-                if metadata is None:
-                    continue
-                for field in ("wiki_key", "title"):
-                    m = re.search(
-                        rf'^{field}:\s*["\']?([^"\'\n]+)["\']?', metadata.group(1),
-                        re.MULTILINE)
-                    if m and m.group(1).strip().strip('"').lower() == wanted:
-                        matches.add(os.path.relpath(path, vault))
-                        break
+                # Wiki keys retain first-top-level-field precedence. Do not
+                # truncate at inner quotes or consume the following line.
+                wiki = None
+                title = None
+                for line in fm.split("\n"):
+                    if line.startswith("wiki_key:") and wiki is None:
+                        wiki = line.split(":", 1)[1].strip().strip("\"'")
+                for line in fm.split("\n"):
+                    if line.startswith("title:"):
+                        title = line.split(":", 1)[1].strip().strip("\"'")
+                if ((wiki and wiki.lower() == wanted)
+                        or (title is not None and title.lower() == wanted)):
+                    matches.add(os.path.relpath(path, vault))
         if len(matches) > 1:
             raise ValueError(
                 f"ambiguous note for {path_or_key!r}: " + ", ".join(sorted(matches))
@@ -461,10 +658,9 @@ def read_note(vault: str, path_or_key: str) -> dict:
         candidate = next(iter(matches), None)
     if candidate is None:
         raise FileNotFoundError(f"no note found for: {path_or_key!r}")
-    abs_path = _resolve_inside(vault, candidate)
     # Hash and decode the same byte snapshot. Reopening the path for content
     # after hashing could pair a prior revision with a concurrent writer's text.
-    data = Path(abs_path).read_bytes()
+    data = _read_regular_note(vault, candidate)
     with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8") as text:
         content = text.read()  # Preserve read_text's universal-newline behavior.
     return {"path": candidate,

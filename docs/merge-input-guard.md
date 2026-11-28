@@ -1,0 +1,11 @@
+# Merge input precheck
+
+The driver suppressed extraction errors and merged the resulting empty temporary files. Missing ancestor, ours or theirs each returned clean rc0. Missing ours or theirs overwrote an existing result with an empty body. Directory, dangling symlink and genuinely unreadable chmod000 inputs also returned 0 in bounded controls.
+
+Before audit log or temporary-file creation, the driver now requires each input to be a readable regular file, otherwise reports the path on stderr and returns 2 without creating/replacing output. Symlinks to readable regular files remain accepted, as do zero-length regular files. This is a deliberate new error status for incomplete input, not a conflict-resolution policy change.
+
+Focused tests cover all three input positions, existing and absent output, for missing files, directories, dangling symlinks, FIFOs and chmod000 files under the nonroot test user. All 30 adverse shapes return 2 promptly, empty stdout, preserve or leave output absent, and do not create the audit-log directory. Six symlink/empty-file shapes remain rc0. Baseline bounded controls exclude FIFO to avoid an unbounded blocking reader; 12 other adverse shapes return 0. The original actual missing-input output capture records the silent empty overwrite. Existing merge body/order/list/conflict suites remain passing.
+
+This is only a precheck: a file can change after the check, a later read can fail, extraction errors remain suppressed, output paths and aliasing are unchanged, and not every readable regular file is valid Markdown/YAML. No general race safety, atomicity, malformed YAML, resource failure, non-POSIX/root, user Git driver installation or live-vault guarantee is made. Direct synthetic driver invocation only for new adverse controls; no hooks or live merge.
+
+Full 262 modules, four partitions: unittest 1063 (222 + 334 + 280 + 227), 2 skipped, 2 expected failures. Pytest 1060 passed (220 + 333 + 280 + 227), 2 skipped, 2 xfailed. chmod000 controls were added after the first unittest run; focused tests and the affected full partition (227) were rerun, and all pytest partitions used the final tests. All originals retained. No candidate assertion failures.

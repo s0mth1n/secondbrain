@@ -31,6 +31,13 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Validate the final selection too: the default path never enters the option loop.
+# Do not report a successful empty audit for a missing or unsupported source.
+if [[ ! -f "$SCAN_PATH" && ! -d "$SCAN_PATH" ]]; then
+    echo "Scan path is not a file or directory: $SCAN_PATH" >&2
+    exit 2
+fi
+
 # Resolver paths are the approved roots for this scan. A file scan resolves
 # against its containing directory; a directory scan uses the directory itself.
 if [[ -f "$SCAN_PATH" ]]; then
@@ -50,22 +57,35 @@ touch "$TMP_BROKEN" "$TMP_TABLE_LINKS" "$TMP_ALIAS_MISMATCH"
 
 # 1. Broken wikilinks
 echo "Checking for broken wikilinks..." >&2
+# Keep extraction in the foreground: process-substitution failures are not
+# propagated by the surrounding while loop, even under pipefail.
+if ! "$SCRIPT_DIR/extract-wikilinks.sh" "$SCAN_PATH" simple > "$TMP_DIR/extracted.txt"; then
+    echo "Wikilink extraction failed; validation incomplete" >&2
+    exit 2
+fi
+sort -u "$TMP_DIR/extracted.txt" > "$TMP_DIR/targets.txt"
 while IFS= read -r target; do
     if [[ -n "$target" ]]; then
         # Skip template examples like [[brain/decisions/...]]
         if [[ "$target" =~ \.\.\. ]]; then
             continue
         fi
-        if ! resolved=$("$SCRIPT_DIR/resolve-wikilink.sh" "$target" "$RESOLVE_ROOT" 2>/dev/null) || [[ -z "$resolved" ]]; then
+        resolve_status=0
+        resolved=$("$SCRIPT_DIR/resolve-wikilink.sh" "$target" "$RESOLVE_ROOT" 2>/dev/null) || resolve_status=$?
+        case "$resolve_status" in
+            0|1|2) ;; # Existing found/absent/ambiguous policy is retained.
+            *) echo "Wikilink resolution failed; validation incomplete" >&2; exit 2 ;;
+        esac
+        if [[ "$resolve_status" != 0 || -z "$resolved" ]]; then
             echo "$target" >> "$TMP_BROKEN"
         fi
     fi
-done < <("$SCRIPT_DIR/extract-wikilinks.sh" "$SCAN_PATH" simple | sort -u)
+done < "$TMP_DIR/targets.txt"
 
 # 2. Table-embedded wikilinks (excluding designated relationship / edge tables)
 echo "Checking for table-embedded wikilinks..." >&2
 "$PYTHON_BIN" - "$SCAN_PATH" "$TMP_TABLE_LINKS" <<'PYEOF'
-import sys, os
+import sys, os, stat
 
 vault, out_path = sys.argv[1], sys.argv[2]
 results = []
@@ -80,11 +100,19 @@ else:
 for p in files:
     if not p.endswith('.md'):
         continue
+    fd = None
     try:
-        with open(p, 'r', encoding='utf-8', errors='ignore') as fp:
+        fd = os.open(p, os.O_RDONLY | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            print(f"Cannot inspect non-regular table scan source: {p}; validation incomplete", file=sys.stderr)
+            sys.exit(2)
+        with os.fdopen(fd, 'r', encoding='utf-8', errors='ignore', closefd=False) as fp:
             lines = fp.readlines()
     except OSError:
         continue
+    finally:
+        if fd is not None:
+            os.close(fd)
 
     in_edges_block = False
     for idx, line in enumerate(lines, 1):
@@ -115,8 +143,9 @@ resolve_script = sys.argv[5]
 
 try:
     proc = subprocess.run([extract_script, vault, "detailed"], capture_output=True, text=True, check=True)
-except (subprocess.SubprocessError, OSError):
-    sys.exit(0)
+except (subprocess.SubprocessError, OSError) as exc:
+    print(f"Wikilink detail extraction failed; validation incomplete: {exc}", file=sys.stderr)
+    sys.exit(2)
 
 mismatches = []
 resolve_cache = {}
@@ -130,7 +159,14 @@ for row in proc.stdout.splitlines():
         continue
     
     if target not in resolve_cache:
-        res_proc = subprocess.run([resolve_script, target, resolve_root], capture_output=True, text=True)
+        try:
+            res_proc = subprocess.run([resolve_script, target, resolve_root], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"Wikilink alias resolution failed; validation incomplete: {exc}", file=sys.stderr)
+            sys.exit(2)
+        if res_proc.returncode not in (0, 1, 2):
+            print("Wikilink alias resolution failed; validation incomplete", file=sys.stderr)
+            sys.exit(2)
         resolve_cache[target] = res_proc.stdout.strip()
     resolved = resolve_cache[target]
     if not resolved or not os.path.exists(resolved):
@@ -171,11 +207,13 @@ PYEOF
 
 case "$FORMAT" in
     json)
+        # Read diagnostic data from files, never giant exec argument strings.
         jq -n \
-            --arg broken "$(cat "$TMP_BROKEN" | jq -R . | jq -s .)" \
-            --arg table "$(cat "$TMP_TABLE_LINKS" | jq -R . | jq -s .)" \
-            --arg alias "$(cat "$TMP_ALIAS_MISMATCH" | jq -R . | jq -s .)" \
-            '{broken_links: $broken, table_links: $table, alias_mismatches: $alias}'
+            --rawfile broken "$TMP_BROKEN" \
+            --rawfile table "$TMP_TABLE_LINKS" \
+            --rawfile alias "$TMP_ALIAS_MISMATCH" \
+            'def lines: split("\n") | if .[-1] == "" then .[:-1] else . end;
+             {broken_links: ($broken | lines), table_links: ($table | lines), alias_mismatches: ($alias | lines)}'
         ;;
     summary|*)
         BROKEN_COUNT=$(wc -l < "$TMP_BROKEN" | tr -d ' ')
