@@ -36,8 +36,6 @@ fi
 
 # Normalize target: strip .md extension if present
 LINK_TARGET="${LINK_TARGET%.md}"
-base=$(basename "$LINK_TARGET")
-normalized="${LINK_TARGET//-/ }"
 
 search_paths=("$VAULT_PATH")
 if [[ "$VAULT_PATH" != "$VAULT_ROOT" ]]; then

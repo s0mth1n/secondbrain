@@ -213,6 +213,9 @@ if re.search(r'^verified:.*$', fm, re.MULTILINE):
             new_fm_lines.append(new_entry)
             skip_sub = True
             replaced = True
+        elif skip_sub and line.startswith('#'):
+            # YAML root comments do not terminate the verified sequence.
+            new_fm_lines.append(line)
         elif skip_sub and (not line.strip() or line.startswith('  ') or line.startswith('\t')):
             continue
         else:

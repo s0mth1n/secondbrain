@@ -58,7 +58,7 @@ def markdown_paths(root):
 existing_targets = {
     path.stem
     for path in markdown_paths(vault.parent)
-    if path.name.lower() != "readme.md"
+    if path.name.lower() != "readme.md" and path.is_file()
 }
 
 for path in sorted(markdown_paths(vault)):
@@ -141,9 +141,10 @@ for path in sorted(markdown_paths(vault)):
             try:
                 target_resolved = target_path.resolve(strict=True)
                 vault_root = vault.parent.resolve(strict=True)
-                if vault_root not in target_resolved.parents or target_resolved.suffix != ".md":
+                if (vault_root not in target_resolved.parents or target_resolved.suffix != ".md"
+                        or not target_resolved.is_file()):
                     raise FileNotFoundError(target)
-            except FileNotFoundError:
+            except (FileNotFoundError, RuntimeError):
                 issues.append(f"{location}: target not found: {target}")
         else:
             target_name = Path(target.removesuffix(".md")).name

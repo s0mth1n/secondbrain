@@ -77,7 +77,7 @@ while IFS= read -r target; do
             *) echo "Wikilink resolution failed; validation incomplete" >&2; exit 2 ;;
         esac
         if [[ "$resolve_status" != 0 || -z "$resolved" ]]; then
-            echo "$target" >> "$TMP_BROKEN"
+            printf '%s\n' "$target" >> "$TMP_BROKEN"
         fi
     fi
 done < "$TMP_DIR/targets.txt"
