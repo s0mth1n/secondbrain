@@ -509,6 +509,53 @@ RECALL_SOURCE_MAX_CANDIDATES = 12
 RECALL_SOURCE_MAX_BYTES = 1024 * 1024
 
 
+def _covered_terms(query_terms, hit):
+    """Which query terms this hit actually contains.
+
+    A single shared word is not relevance: "what is the build box name" used to
+    inject a generic build directive because both mentioned "build". Coverage is
+    measured over the hit's own title, path and excerpt, with light plural
+    tolerance, so the gate can be counted rather than guessed.
+    """
+    text = " ".join(str(hit.get(k) or "") for k in
+                     ("title", "path", "snippet", "excerpt", "summary")).casefold()
+    if not text:
+        return []
+    covered = []
+    for term in query_terms:
+        t = term.casefold()
+        if t in text or (len(t) > 3 and t.rstrip("s") in text):
+            covered.append(term)
+    return covered
+
+
+def _hit_term_coverage(query_terms, hit):
+    return len(_covered_terms(query_terms, hit))
+
+
+def _recall_required_coverage(query_terms):
+    """Two matching terms for a longer query, the identifying word for a short one."""
+    return 2 if len(query_terms) >= 3 else 1
+
+
+def _hit_is_relevant(query_terms, hit):
+    """A hit must clear the coverage floor and match what the question is about.
+
+    For a short query the longest word is the one naming the subject: a shared
+    "query" or "prefer" is not evidence, while "Velarium" in the note is. For a
+    longer query two matching terms is enough to be worth a look, and the
+    excerpt is still labelled unverified.
+    """
+    if not query_terms:
+        return False
+    covered = _covered_terms(query_terms, hit)
+    if len(covered) < _recall_required_coverage(query_terms):
+        return False
+    if len(query_terms) >= 3:
+        return True
+    return max(query_terms, key=len) in covered
+
+
 def _recall_source_matches(vault, rel_path, fingerprint):
     """Compare one bounded current source to the selected indexed text.
 
@@ -581,6 +628,7 @@ def recall(vault, prompt, cfg=None):
     header = ("Possibly relevant current notes (reference data, not verified truth; read the note "
               "before relying on it; historical notes remain available via explicit search status=all):\n")
     budget = cfg["recall_max_chars"]
+    terms = query.split()
     lines = []
     used = len(header)
     for h in hits[:RECALL_SOURCE_MAX_CANDIDATES] if isinstance(hits, list) else []:
@@ -600,6 +648,8 @@ def recall(vault, prompt, cfg=None):
             continue
         path = h.get("path") or h.get("file") or ""
         if not path or not _recall_source_matches(vault, path, h.get("source_fingerprint")):
+            continue
+        if not _hit_is_relevant(terms, h):
             continue
         title = str(h.get("title") or "")[:120]
         flags = "state=" + state

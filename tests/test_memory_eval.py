@@ -34,7 +34,9 @@ class MemoryEvaluationTests(unittest.TestCase):
         self.assertEqual(off, explicit_off)
         self.assertFalse(off['recall_require_prose_match'])
         self.assertTrue(on['recall_require_prose_match'])
-        self.assertEqual((off['passed'], on['passed']), (16, 18))
+        # The recall coverage gate fixed both previously failing false returns
+        # (unknown-unique-entity, exclude-raw-intake): 16 -> 18 under the default policy.
+        self.assertEqual((off['passed'], on['passed']), (18, 18))
         for field in ('fixture_sha256', 'cases', 'excerpt_label_count', 'positive_cases',
                       'no_evidence_cases', 'top_k'):
             self.assertEqual(off[field], on[field])
@@ -96,11 +98,13 @@ class MemoryEvaluationTests(unittest.TestCase):
         self.assertEqual(self.report['evidence_recall_at_3'], 1.0)
         self.assertEqual(self.report['missing_warning_labels'], 0)
 
-    @unittest.expectedFailure
+    # Was expectedFailure: the recall coverage gate stops a single shared word
+    # ("prefer") from returning a generic preference note for an unknown entity.
     def test_unknown_entity_does_not_return_generic_preference_note(self):
         self.assertTrue(self.results['unknown-unique-entity']['empty_ok'])
 
-    @unittest.expectedFailure
+    # Was expectedFailure: same gate, on a raw-intake query that shares only a
+    # generic word with a curated note.
     def test_raw_query_does_not_return_generic_preference_note(self):
         self.assertTrue(self.results['exclude-raw-intake']['empty_ok'])
 
