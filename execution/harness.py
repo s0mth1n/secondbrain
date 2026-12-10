@@ -593,7 +593,7 @@ def _recall_source_matches(vault, rel_path, fingerprint):
         return False
 
 
-def _recall_prose_matches(query, excerpt):
+def _recall_prose_matches(query, excerpt, vault=None):
     """Opt-in lexical gate over delivered excerpt only, not entailment."""
     if not query or not excerpt:
         return False
@@ -604,7 +604,9 @@ def _recall_prose_matches(query, excerpt):
             conn.execute('INSERT INTO prose VALUES(?)', (excerpt,))
             return conn.execute('SELECT 1 FROM prose WHERE prose MATCH ?',
                                 (' OR '.join(terms),)).fetchone() is not None
-    except (sqlite3.Error, UnicodeError):
+    except (sqlite3.Error, UnicodeError) as exc:
+        if vault:
+            _log(vault, f"recall: prose gate unavailable ({type(exc).__name__}); hit dropped")
         return False
 
 
@@ -621,7 +623,13 @@ def recall(vault, prompt, cfg=None):
                      "--limit", str(cfg["recall_limit"]), "--status", "active",
                      "--source-fingerprint"], vault)
         hits = json.loads(proc.stdout) if proc.returncode == 0 and proc.stdout.strip() else []
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        # An empty recall and a broken search both used to return "". They mean
+        # different things, so the failure is recorded where failures go.
+        _log(vault, f"recall: search failed ({type(exc).__name__}); no notes injected")
+        return ""
+    if proc.returncode != 0:
+        _log(vault, f"recall: search exited {proc.returncode}; no notes injected")
         return ""
     if isinstance(hits, dict):
         hits = hits.get("results") or hits.get("hits") or []
@@ -663,7 +671,7 @@ def recall(vault, prompt, cfg=None):
         snippet = " ".join(str(snip).split())[:240]
         room = budget - used - len(base) - 3
         delivered = snippet[:room] if snippet and room > 0 else ""
-        if cfg.get("recall_require_prose_match", False) and not _recall_prose_matches(query, delivered):
+        if cfg.get("recall_require_prose_match", False) and not _recall_prose_matches(query, delivered, vault):
             continue
         line = base + (": " + delivered if delivered else "")
         lines.append(line)

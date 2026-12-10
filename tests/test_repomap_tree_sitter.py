@@ -96,6 +96,16 @@ class RepomapParserTests(unittest.TestCase):
             self.assertIn("tree_sitter==0.21.3",
                           (REPO_ROOT / "execution" / name).read_text(encoding="utf-8"), name)
 
+    def test_unparsable_file_is_marked_in_the_map(self):
+        (self.repo / "broken.py").write_text("def broken(:\n", encoding="utf-8")
+        (self.repo / "ok.py").write_text("def good():\n    pass\n", encoding="utf-8")
+        p = self.run_repomap(True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        # An empty skeleton and a file that never parsed used to look identical.
+        self.assertIn("<!-- unparsed: 1 file(s) produced no skeleton: broken.py -->", p.stdout)
+        self.assertIn("[WARN]", p.stderr)
+        self.assertIn("- function: good", p.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

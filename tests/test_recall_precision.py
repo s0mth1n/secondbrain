@@ -97,6 +97,15 @@ class RecallPrecisionTests(fixture.VaultCase):
                                             "snippet": "Velarium is the project"}))
         # "query" and "prefer" are generic; neither identifies the subject.
         self.assertFalse(h._hit_is_relevant(["velariumhypernova", "prefer"], generic))
+    def test_a_failed_search_is_logged_not_silently_empty(self):
+        from unittest import mock
+        with mock.patch.object(self.h, "_run", side_effect=OSError("boom")):
+            out = self.h.recall(str(self.vault), "what is the build box name")
+        self.assertEqual(out, "")
+        log = (self.vault / ".secondbrain" / "hook.log").read_text(encoding="utf-8")
+        self.assertIn("recall: search failed", log)
+        self.assertIn("no notes injected", log)
+
 
 if __name__ == "__main__":
     unittest.main()

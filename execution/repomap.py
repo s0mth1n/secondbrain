@@ -108,6 +108,12 @@ def _first_identifier(node) -> str:
     return ""
 
 
+# Files whose extraction failed, cleared per generate_repomap() call. An empty
+# skeleton and an unreadable or unparsable file both used to come back as [],
+# so the map could not tell "no symbols" from "never parsed".
+UNPARSED: List[str] = []
+
+
 def parser_capability() -> str:
     """State what the map was actually built with instead of implying AST coverage."""
     if get_parser is not None:
@@ -135,6 +141,7 @@ def get_ast_skeleton(filepath: str) -> List[str]:
                             results.append(f"  - method: {item.name}")
             return results
         except (SyntaxError, ValueError, OSError):
+            UNPARSED.append(filepath)
             return []
 
     # 2. Go files via regex
@@ -201,6 +208,7 @@ def get_ast_skeleton(filepath: str) -> List[str]:
                             results.append(f"- {child.type.split('_')[0]}: {name}")
                 return results
             except (ValueError, OSError):
+                UNPARSED.append(filepath)
                 pass
 
     return []
@@ -210,6 +218,7 @@ def generate_repomap(repo_path: str, max_lines: int = 300, max_tokens: Optional[
     if max_lines < 0 or max_depth < 0 or (max_tokens is not None and max_tokens < 0):
         raise ValueError("repomap budgets must be nonnegative")
     repo_name = os.path.basename(repo_path)
+    UNPARSED.clear()
 
     output = []
     output.append(f"# Repomap for: {repo_name}")
@@ -282,6 +291,10 @@ def generate_repomap(repo_path: str, max_lines: int = 300, max_tokens: Optional[
             break
 
     output.append("```\n")
+    if UNPARSED:
+        names = ", ".join(os.path.relpath(f, repo_path) for f in UNPARSED[:5])
+        more = "" if len(UNPARSED) <= 5 else f" (+{len(UNPARSED) - 5} more)"
+        output.append(f"<!-- unparsed: {len(UNPARSED)} file(s) produced no skeleton: {names}{more} -->")
     return "\n".join(output)
 
 
@@ -311,7 +324,12 @@ def main():
             sys.exit(2)
         print(f"[WARN] {message}", file=sys.stderr)
 
-    print(generate_repomap(repo_path, max_lines=args.max_lines, max_tokens=args.max_tokens, max_depth=args.max_depth))
+    rendered = generate_repomap(repo_path, max_lines=args.max_lines, max_tokens=args.max_tokens,
+                                max_depth=args.max_depth)
+    if UNPARSED:
+        print(f"[WARN] {len(UNPARSED)} file(s) produced no skeleton and are marked "
+              "unparsed in the map", file=sys.stderr)
+    print(rendered)
 
 
 if __name__ == "__main__":
