@@ -11,6 +11,7 @@ Enforces strict token limits to prevent LLM context-window bloat and hallucinati
 """
 
 import os
+import sys
 import hashlib
 import glob
 import json
@@ -54,8 +55,11 @@ def get_agent_baton(agent_name: str) -> str:
         try:
             with open(baton_file, "r", encoding="utf-8") as fp:
                 return fp.read().strip()
-        except OSError:
-            pass
+        except OSError as exc:
+            # A baton that exists but cannot be read is not the same as no baton:
+            # say which it was instead of handing back an empty baton.
+            print(f"[WARN] baton {baton_file} exists but could not be read "
+                  f"({type(exc).__name__}); continuing with no baton", file=sys.stderr)
     return ""
 
 
