@@ -54,6 +54,26 @@ Persisted in `~/.codex/config.toml` under `[mcp_servers]`, shared by the
 Codex CLI, IDE extension and desktop app.
 Source: https://learn.chatgpt.com/docs/extend/mcp.md
 
+### Claude Code (CLI / IDE / desktop)
+
+```bash
+claude mcp add secondbrain -- ~/secondbrain/execution/sb mcp
+```
+
+For automatic startup context, recall and capture, install the hooks instead of
+(or as well as) the MCP server:
+
+```bash
+~/secondbrain/execution/sb harness install claude-code --apply
+```
+
+That merges four hook entries into `~/.claude/settings.json` (SessionStart,
+UserPromptSubmit, Stop, SessionEnd), backing the file up first and replacing only
+its own handlers. SessionStart and UserPromptSubmit inject the bridge's text as
+`hookSpecificOutput.additionalContext`; Stop captures the turn from the payload's
+`last_assistant_message`. Review the entries in `/hooks` afterwards.
+Source: https://code.claude.com/docs/en/hooks
+
 ### Hermes Agent (NousResearch)
 
 ```bash

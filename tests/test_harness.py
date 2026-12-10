@@ -698,7 +698,8 @@ class InstallTests(VaultCase):
 
     def test_status_never_claims_installed_client_verification(self):
         rows = self.h.status(str(self.vault))["harnesses"]
-        self.assertEqual({r["harness"] for r in rows}, {"codex", "antigravity", "hermes", "generic"})
+        self.assertEqual({r["harness"] for r in rows},
+                         {"codex", "antigravity", "hermes", "claude-code", "generic"})
         self.assertTrue(all(r["verified_in_installed_client"] is False for r in rows))
 
     def test_unknown_harness_rejected(self):

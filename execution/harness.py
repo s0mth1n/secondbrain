@@ -1425,6 +1425,14 @@ def render(result, harness, native_event, fmt=None):
         if ev == "turn_end":
             return json.dumps({"decision": "allow"})
         return "{}"
+    if fmt in ("claude-code", "claudecode"):
+        # Claude Code reads injected context only from hookSpecificOutput.additionalContext
+        # (code.claude.com/docs/en/hooks); a top-level key is silently ignored.
+        if ev in ("session_start", "prompt") and ctx:
+            return json.dumps({"hookSpecificOutput": {
+                "hookEventName": "SessionStart" if ev == "session_start" else "UserPromptSubmit",
+                "additionalContext": ctx}})
+        return "{}"
     return json.dumps(result)
 
 
@@ -1501,6 +1509,20 @@ HARNESSES = {
         "docs": ["https://hermes-agent.nousresearch.com/docs/developer-guide/memory-provider-plugin"],
         "notes": "Only one external memory provider is active at a time (memory.provider).",
     },
+    "claude-code": {
+        "label": "Claude Code (CLI / IDE / desktop)",
+        "maturity": "contract-tested: output shape matches Claude Code's documented hookSpecificOutput contract",
+        "binary": "claude",
+        "config_dir": "~/.claude",
+        "events": {"SessionStart": "session_start", "UserPromptSubmit": "prompt",
+                   "Stop": "turn_end", "SessionEnd": "session_end"},
+        "mechanism": "settings.json command hooks (+ MCP + CLAUDE.md)",
+        "docs": ["https://code.claude.com/docs/en/hooks",
+                 "https://code.claude.com/docs/en/hooks-guide"],
+        "notes": "Stop carries last_assistant_message; read it instead of transcript_path, "
+                 "which can lag the turn. Context is injected only through "
+                 "hookSpecificOutput.additionalContext.",
+    },
     "generic": {
         "label": "Any harness with command hooks or a shell",
         "maturity": "generic: depends on the harness's hook payload",
@@ -1534,6 +1556,13 @@ def render_adapter(name, out_dir, vault=None):
             f"MCP: codex mcp add secondbrain -- {sb} mcp\n")
     elif name == "antigravity":
         _render_antigravity(out, vault)
+    elif name == "claude-code":
+        (out / "settings.hooks.json").write_text(
+            json.dumps({"hooks": claude_code_hook_entries(vault)}, indent=2) + "\n")
+        (out / "README.md").write_text(
+            "Claude Code adapter. Merge settings.hooks.json into ~/.claude/settings.json\n"
+            "(`sb harness install claude-code --apply`), then review the hooks in /hooks.\n"
+            f"MCP: claude mcp add secondbrain -- {sb} mcp\n")
     elif name == "hermes":
         _render_hermes(out, vault)
     else:
@@ -1555,6 +1584,27 @@ def codex_hook_entries(vault):
         # no output and never blocks the compaction.
         "PreCompact": [{"matcher": "manual|auto", "hooks": [dict(secondbrain, timeout=60)]}],
     }
+
+
+def claude_code_hook_entries(vault):
+    """Hook groups in Claude Code's settings.json shape: event -> [{matcher?, hooks: [...]}].
+
+    Only `type` and `command` are set on a handler: those are the documented
+    fields, and the bridge answers in under a second, so no timeout is imposed.
+    """
+    cmd = f"{_sb_path()} hook --harness claude-code"
+    handler = {"type": "command", "command": cmd}
+    return {
+        "SessionStart": [{"matcher": "startup|resume|clear|compact|fork",
+                          "hooks": [dict(handler)]}],
+        "UserPromptSubmit": [{"hooks": [dict(handler)]}],
+        "Stop": [{"hooks": [dict(handler)]}],
+        "SessionEnd": [{"hooks": [dict(handler)]}],
+    }
+
+
+def _is_secondbrain_claude_handler(handler):
+    return "hook --harness claude-code" in str((handler or {}).get("command") or "")
 
 
 def _render_antigravity(out, vault):
@@ -1632,6 +1682,8 @@ def status(vault=None):
             files = _marker_in(os.path.join(cdir, "hooks.json"))
         elif name == "antigravity" and cdir:
             files = os.path.isfile(os.path.join(cdir, "plugins", "secondbrain", "plugin.json"))
+        elif name == "claude-code" and cdir:
+            files = _marker_in(os.path.join(cdir, "settings.json"), "hook --harness claude-code")
         elif name == "hermes" and cdir:
             home = os.environ.get("HERMES_HOME", cdir)
             files = os.path.isfile(os.path.join(os.path.expanduser(home), "plugins",
@@ -1719,6 +1771,26 @@ def install(name, vault=None, apply=False, target=None, experimental=False):
             Path(tmp).write_text(json.dumps(merged, indent=2) + "\n")
             os.replace(tmp, dest)
         plan.append(f"then: codex mcp add secondbrain -- {_sb_path()} mcp ; open /hooks in Codex and trust them")
+    elif name == "claude-code":
+        dest = Path(target or os.path.expanduser("~/.claude")) / "settings.json"
+        existing = {}
+        if dest.exists():
+            try:
+                existing = json.loads(dest.read_text())
+            except ValueError:
+                raise ValueError(f"{dest} is not valid JSON; refusing to modify it")
+            if not isinstance(existing, dict):
+                raise ValueError(f"{dest} is not a JSON object; refusing to modify it")
+        merged = merge_claude_hooks(existing, claude_code_hook_entries(vault))
+        plan.append(f"merge secondbrain hooks into {dest} (idempotent, backup first)")
+        if apply:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                shutil.copy(dest, f"{dest}.bak-{int(time.time())}")
+            tmp = f"{dest}.{os.getpid()}.tmp"
+            Path(tmp).write_text(json.dumps(merged, indent=2) + "\n")
+            os.replace(tmp, dest)
+        plan.append(f"then: claude mcp add secondbrain -- {_sb_path()} mcp ; review the hooks in /hooks")
     elif name in ("antigravity", "hermes"):
         if name == "antigravity" and not experimental:
             raise ValueError("the Antigravity adapter is EXPERIMENTAL (hook output shapes are unverified "
@@ -1753,6 +1825,23 @@ def merge_codex_hooks(existing, ours):
         hooks[event] = kept + groups
     merged["hooks"] = hooks
     merged.setdefault("description", "secondbrain memory hooks")
+    return merged
+
+
+def merge_claude_hooks(existing, ours):
+    """Add our hook groups to a Claude Code settings.json without touching anyone else's.
+
+    Only our own handlers are replaced, so a second install is a no-op and
+    every unrelated setting and hook group survives verbatim. No extra
+    top-level keys are invented: settings.json is validated by the client.
+    """
+    merged = dict(existing)
+    hooks = dict(merged.get("hooks") or {})
+    for event, groups in ours.items():
+        kept = [g for g in hooks.get(event, [])
+                if not any(_is_secondbrain_claude_handler(h) for h in (g.get("hooks") or []))]
+        hooks[event] = kept + groups
+    merged["hooks"] = hooks
     return merged
 
 
