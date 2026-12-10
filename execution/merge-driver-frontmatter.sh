@@ -44,13 +44,30 @@ ANCESTOR_FENCE=$(read_fence "$ANCESTOR") || exit 2
 OURS_FENCE=$(read_fence "$OURS") || exit 2
 THEIRS_FENCE=$(read_fence "$THEIRS") || exit 2
 
-# Log merge attempt for audit
-# `set -u` is active and git does not always export HOME (notably in CI and
-# some sandboxes), which killed the driver on an unbound variable before it
-# reached any real work. Default it to the repo's .git dir.
-MERGE_LOG="${HOME:-$PWD/.git}/.secondbrain/merge-log.txt"
-mkdir -p "$(dirname "$MERGE_LOG")"
-echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] MERGE: ancestor=$ANCESTOR ours=$OURS theirs=$THEIRS output=$OUTPUT" >> "$MERGE_LOG"
+# Log merge attempt for audit. `set -u` is active and git does not always export
+# HOME (notably in CI and some sandboxes), which killed the driver on an unbound
+# variable before it reached any real work. In a linked worktree `.git` is a
+# pointer file, not a directory, so the old `$PWD/.git` fallback made the mkdir
+# below fail and its error replaced the merge's own diagnostic. Ask git for the
+# real git dir, fall back to TMPDIR, and never let logging failure stop the merge
+# or mask what it reports.
+merge_log_path() {
+    if [[ -n "${HOME:-}" ]]; then
+        printf '%s/.secondbrain/merge-log.txt' "$HOME"
+        return 0
+    fi
+    local git_dir
+    if git_dir="$(git rev-parse --git-dir 2>/dev/null)" && [[ -n "$git_dir" ]]; then
+        printf '%s/secondbrain/merge-log.txt' "$git_dir"
+        return 0
+    fi
+    printf '%s/secondbrain-merge-%s.log' "${TMPDIR:-/tmp}" "$(id -u)"
+}
+MERGE_LOG="$(merge_log_path)"
+mkdir -p "$(dirname "$MERGE_LOG")" 2>/dev/null || true
+printf '[%s] MERGE: ancestor=%s ours=%s theirs=%s output=%s\n' \
+    "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ANCESTOR" "$OURS" "$THEIRS" "$OUTPUT" \
+    >> "$MERGE_LOG" 2>/dev/null || true
 
 # Helper: extract frontmatter (between --- delimiters)
 extract_frontmatter() {

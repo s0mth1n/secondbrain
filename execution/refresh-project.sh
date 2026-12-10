@@ -17,7 +17,9 @@ ensure_venv() {
     if [[ ! -d "$VENV_DIR" ]]; then
         echo "[INFO] Setting up Python virtual environment for repomap..."
         python3 -m venv "$VENV_DIR" || return 1
-        "${VENV_DIR}/bin/pip" install tree_sitter==0.21.3 tree_sitter_languages >/dev/null 2>&1 || true
+        if ! "${VENV_DIR}/bin/pip" install tree_sitter==0.21.3 tree_sitter_languages >/dev/null 2>&1; then
+            echo "[WARN] tree-sitter install failed: repomaps will omit C/C++/Java skeletons. Retry: ${VENV_DIR}/bin/pip install tree_sitter==0.21.3 tree_sitter_languages" >&2
+        fi
     fi
 }
 

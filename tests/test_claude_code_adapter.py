@@ -95,8 +95,11 @@ class ClaudeCodeAdapterTests(fixture.VaultCase):
             self.assertEqual(len(ours), 1, ev)
         self.assertTrue(list((home / ".claude").glob("settings.json.bak-*")))
 
+        backups = sorted((home / ".claude").glob("settings.json.bak-*"))
         self.h.install("claude-code", str(self.vault), apply=True, target=str(home / ".claude"))
         again = json.loads(settings.read_text())
+        # A second identical apply must not touch the file or add a backup (M2).
+        self.assertEqual(sorted((home / ".claude").glob("settings.json.bak-*")), backups)
         for ev in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"):
             ours = [g for g in again["hooks"][ev]
                     if any("hook --harness claude-code" in h["command"] for h in g["hooks"])]

@@ -2,8 +2,10 @@
 """
 execution/repomap.py
 AST and symbol-based code skeleton and repository map generator.
-Zero mandatory external dependencies (uses Python built-in ast + regex fallbacks).
-Supports tree-sitter when installed.
+Python files use the built-in ast module and a regex fallback covers the rest.
+tree-sitter is a declared dependency in requirements.txt; when it is missing the
+map says so on stdout and on stderr instead of quietly dropping C/C++/Java
+skeletons. `--require-tree-sitter` turns that degradation into a hard failure.
 """
 
 import os
@@ -90,6 +92,29 @@ def is_ignored(rel_path: str, is_dir: bool, patterns: List[str]) -> bool:
     return False
 
 
+def _first_identifier(node) -> str:
+    """Deepest-first search for the declared name inside a tree-sitter node.
+
+    A direct-child scan is not enough: in C a function_definition nests its name
+    inside function_declarator, so scanning only direct children found nothing and
+    the AST path returned no skeletons even with tree-sitter installed.
+    """
+    for child in node.children:
+        if child.type in ("identifier", "name", "field_identifier", "type_identifier"):
+            return child.text.decode("utf-8", errors="replace")
+        found = _first_identifier(child)
+        if found:
+            return found
+    return ""
+
+
+def parser_capability() -> str:
+    """State what the map was actually built with instead of implying AST coverage."""
+    if get_parser is not None:
+        return "tree-sitter"
+    return "python-ast+regex (tree-sitter missing: C/C++/Java skeletons omitted)"
+
+
 def get_ast_skeleton(filepath: str) -> List[str]:
     ext = os.path.splitext(filepath)[1].lower()
 
@@ -171,12 +196,8 @@ def get_ast_skeleton(filepath: str) -> List[str]:
                 results = []
                 for child in tree.root_node.children:
                     if any(k in child.type for k in ["class", "struct", "function", "method"]):
-                        name = "unknown"
-                        for c in child.children:
-                            if c.type in ["identifier", "name"]:
-                                name = c.text.decode("utf-8", errors="replace")
-                                break
-                        if name != "unknown":
+                        name = _first_identifier(child)
+                        if name:
                             results.append(f"- {child.type.split('_')[0]}: {name}")
                 return results
             except (ValueError, OSError):
@@ -192,6 +213,7 @@ def generate_repomap(repo_path: str, max_lines: int = 300, max_tokens: Optional[
 
     output = []
     output.append(f"# Repomap for: {repo_name}")
+    output.append(f"<!-- parser: {parser_capability()} -->")
     output.append("## Structure\n")
     output.append("```text")
 
@@ -269,6 +291,8 @@ def main():
     parser.add_argument("--max-lines", type=int, default=300, help="Maximum repomap output lines (default: 300)")
     parser.add_argument("--max-tokens", type=int, default=None, help="Maximum token budget (translates to character limits)")
     parser.add_argument("--max-depth", type=int, default=4, help="Maximum directory depth (default: 4)")
+    parser.add_argument("--require-tree-sitter", action="store_true",
+                        help="exit 2 instead of degrading when tree-sitter is missing")
 
     args = parser.parse_args()
     if args.max_lines < 0 or args.max_depth < 0 or (args.max_tokens is not None and args.max_tokens < 0):
@@ -278,6 +302,14 @@ def main():
     if not os.path.isdir(repo_path):
         print(f"Error: Directory {repo_path} does not exist.", file=sys.stderr)
         sys.exit(1)
+
+    if get_parser is None:
+        message = ("tree-sitter is not installed: this map omits C/C++/Java skeletons. "
+                   "Install requirements.txt (tree_sitter==0.21.3 tree_sitter_languages).")
+        if args.require_tree_sitter or os.environ.get("SB_REQUIRE_TREE_SITTER") == "1":
+            print(f"[ERROR] {message}", file=sys.stderr)
+            sys.exit(2)
+        print(f"[WARN] {message}", file=sys.stderr)
 
     print(generate_repomap(repo_path, max_lines=args.max_lines, max_tokens=args.max_tokens, max_depth=args.max_depth))
 

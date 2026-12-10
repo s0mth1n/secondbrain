@@ -1762,8 +1762,12 @@ def install(name, vault=None, apply=False, target=None, experimental=False):
             except ValueError:
                 raise ValueError(f"{dest} is not valid JSON; refusing to modify it")
         merged = merge_codex_hooks(existing, codex_hook_entries(vault))
-        plan.append(f"merge secondbrain hooks into {dest} (idempotent, backup first)")
-        if apply:
+        rendered = json.dumps(merged, indent=2) + "\n"
+        unchanged = dest.exists() and dest.read_text() == rendered
+        plan.append(f"merge secondbrain hooks into {dest}" +
+                    (" (already up to date; nothing written)" if unchanged
+                     else " (idempotent, backup first)"))
+        if apply and not unchanged:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
                 shutil.copy(dest, f"{dest}.bak-{int(time.time())}")
@@ -1782,8 +1786,12 @@ def install(name, vault=None, apply=False, target=None, experimental=False):
             if not isinstance(existing, dict):
                 raise ValueError(f"{dest} is not a JSON object; refusing to modify it")
         merged = merge_claude_hooks(existing, claude_code_hook_entries(vault))
-        plan.append(f"merge secondbrain hooks into {dest} (idempotent, backup first)")
-        if apply:
+        rendered = json.dumps(merged, indent=2) + "\n"
+        unchanged = dest.exists() and dest.read_text() == rendered
+        plan.append(f"merge secondbrain hooks into {dest}" +
+                    (" (already up to date; nothing written)" if unchanged
+                     else " (idempotent, backup first)"))
+        if apply and not unchanged:
             dest.parent.mkdir(parents=True, exist_ok=True)
             if dest.exists():
                 shutil.copy(dest, f"{dest}.bak-{int(time.time())}")
